@@ -13,7 +13,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 from provider_api import OwnedPlaybackAPI, Selection, HLS_TYPE
-from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT
+from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT, CAPTURE_FPS
 
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
 EMBED = b'''<!doctype html><html lang="en"><meta charset="utf-8">
@@ -27,7 +27,7 @@ DEMO = b'''<!doctype html><html lang="en"><meta charset="utf-8">
 <title>Embedded HLS demo</title>
 <style>body{font:16px system-ui;background:#10141e;color:white;max-width:900px;margin:30px auto;padding:16px}iframe{width:100%;aspect-ratio:16/9;border:0;background:#000}a{color:#a5daff}</style>
 <h1>Embedded HLS demo</h1><iframe title="Demo video player" src="/demo/embed/movie/1" allow="autoplay; fullscreen" allowfullscreen></iframe>
-<p>Original generated test pattern. This is the independent source player, before the decoder. Native HLS playback requires a compatible browser.</p>
+<p>Original generated test pattern and quiet test tone. This is the independent source player, before the decoder. Native HLS playback requires a compatible browser.</p>
 <p><a href="/">Decoded output</a> &middot; <a href="/health">Decoder health</a></p></html>'''
 OUTPUT_PAGE = b'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Stereo Live Decoder</title>
@@ -60,7 +60,8 @@ def stop_process(proc):
 
 def source_input(args):
     if not args.input:
-        return ["-re", "-f", "lavfi", "-i", "testsrc2=size=960x540:rate=24"], 960, 540
+        return ["-re", "-f", "lavfi", "-i",
+                f"testsrc2=size=960x540:rate={args.fps}[out0];sine=frequency=440:sample_rate=48000,volume=0.05[out1]"], 960, 540
     root = pathlib.Path(args.media_root).resolve()
     src = (root / args.input).resolve()
     if not src.is_relative_to(root) or not src.is_file() or src.suffix.lower() not in {
@@ -80,17 +81,40 @@ def source_input(args):
     return ["-re", "-stream_loop", "-1", "-protocol_whitelist", "file,pipe", "-i", str(src)], sw, sh
 
 
-def encode(input_args, directory, filename, width, height):
+def playback_input(playback, *, loopback=False):
+    """Ingest only the provider's explicitly exported media, never its embed HTML."""
+    args = [
+        "-protocol_whitelist", "http,tcp" if loopback else "https,tls,tcp",
+        "-rw_timeout", "15000000",
+    ]
+    if not loopback:
+        args += ["-tls_verify", "1"]
+    if playback.content_type == HLS_TYPE and playback.stream_mode == "live":
+        args += ["-live_start_index", "-1"]
+    # Live HLS is paced by its producer. VOD is paced in real time.
+    if playback.stream_mode == "vod":
+        args += ["-re"]
+    return args + ["-i", playback.media_url]
+
+
+def encode(input_args, directory, filename, width, height, *, fps=30, stream_mode="live"):
     directory.mkdir(parents=True, exist_ok=True)
+    flags = "independent_segments+temp_file"
+    if stream_mode == "vod":
+        # Keep earlier segments available for starting at the beginning and seeking.
+        playlist_args = ["-hls_playlist_type", "event", "-hls_list_size", "0"]
+    else:
+        flags += "+delete_segments"
+        playlist_args = ["-hls_list_size", "6", "-hls_delete_threshold", "2"]
+    gop = str(fps * 2)
     cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", *input_args,
-        "-filter_threads", "1", "-vf", f"scale={width}:{height},setsar=1,fps=24,format=yuv420p",
+        "-filter_threads", "1", "-vf", f"scale={width}:{height},setsar=1,fps={fps},format=yuv420p",
         "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
         "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-crf", "21", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+        "-crf", "21", "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "128k", "-f", "hls", "-hls_time", "2",
-        "-hls_list_size", "6", "-hls_delete_threshold", "2",
-        "-hls_flags", "delete_segments+independent_segments+temp_file",
+        *playlist_args, "-hls_flags", flags,
         "-hls_segment_filename", str(directory / "segment%09d.ts"),
         str(directory / filename),
     ]
@@ -146,7 +170,7 @@ class DemoProvider:
         inp, sw, sh = source_input(args)
         self.width, self.height = fit(sw, sh, 960, 540)
         try:
-            self.proc = encode(inp, self.folder, "index.m3u8", self.width, self.height)
+            self.proc = encode(inp, self.folder, "index.m3u8", self.width, self.height, fps=args.fps)
             provider = self
 
             class Handler(HandlerBase):
@@ -172,7 +196,9 @@ class DemoProvider:
         elif path == self.selection.playback_path:
             data = {
                 "embed_path": self.selection.embed_path,
+                "media_path": "/media/index.m3u8",
                 "hls_path": "/media/index.m3u8",
+                "stream_mode": "live",
                 "content_type": HLS_TYPE,
                 "transcode_allowed": True,
                 "width": self.width, "height": self.height,
@@ -221,14 +247,15 @@ def main():
     p.add_argument("--port", type=int, default=int(os.getenv("PORT", "8090")))
     p.add_argument("--width", type=positive, default=960)
     p.add_argument("--height", type=positive, default=540)
+    p.add_argument("--fps", type=int, choices=(24, 30, 60), default=int(os.getenv("OUTPUT_FPS", "30")))
     p.add_argument("--origin", default=os.getenv("PWA_ORIGIN", ""))
     p.add_argument("--provider-origin", default=os.getenv("OWNED_PROVIDER_ORIGIN", ""))
     p.add_argument("--iframe-capture-demo", action="store_true", help="Render and capture the bundled iframe-only fixture")
     p.add_argument("--chromium-path", default=os.getenv("CHROMIUM_PATH", "/usr/bin/chromium"))
     p.add_argument("--kind", choices=("movie", "tv"), default=os.getenv("TITLE_KIND", "movie"))
     p.add_argument("--title-id", type=int, default=int(os.getenv("TITLE_ID", "1")))
-    p.add_argument("--season", type=int, default=os.getenv("TITLE_SEASON"))
-    p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE"))
+    p.add_argument("--season", type=int, default=os.getenv("TITLE_SEASON") or None)
+    p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE") or None)
     args = p.parse_args()
     selection = Selection(args.kind, args.title_id, args.season, args.episode)
     if sum(bool(x) for x in (args.input, args.provider_origin, args.iframe_capture_demo)) > 1:
@@ -242,6 +269,9 @@ def main():
         server = None
         try:
             hls = workspace / "hls"
+            playback = None
+            stream_mode = "live"
+            fps = CAPTURE_FPS if capture else args.fps
             if capture:
                 # The iframe-only mode never observes or retrieves a media URL.
                 width, height = fit(CAPTURE_WIDTH, CAPTURE_HEIGHT, args.width, args.height)
@@ -257,11 +287,10 @@ def main():
                 playback = api.get_playback(selection)
                 print("Resolved owned provider playback API", flush=True)
                 width, height = fit(playback.width, playback.height, args.width, args.height)
-                proc = encode([
-                    "-protocol_whitelist", "http,tcp" if provider else "https,tls,tcp",
-                    "-rw_timeout", "15000000", "-live_start_index", "-1",
-                    *([] if provider else ["-tls_verify", "1", "-re"]), "-i", playback.hls_url,
-                ], hls, "live.m3u8", width, height)
+                stream_mode = playback.stream_mode
+                proc = encode(playback_input(playback, loopback=bool(provider)),
+                              hls, "live.m3u8", width, height,
+                              fps=fps, stream_mode=stream_mode)
 
             class Handler(HandlerBase):
                 def extra_headers(self):
@@ -272,12 +301,16 @@ def main():
                 def do_GET(self):
                     path = urlsplit(self.path).path
                     if path == "/health":
-                        ready = (not capture or capture.ready()) and (not provider or provider.ready()) and (hls / "live.m3u8").is_file() and proc.poll() is None
+                        running = proc.poll() is None
+                        complete = stream_mode == "vod" and proc.poll() == 0
+                        ready = (not capture or capture.ready()) and (not provider or provider.ready()) and (hls / "live.m3u8").is_file() and (running or complete)
                         data = {
-                            "ready": ready, "ffmpeg_running": proc.poll() is None,
+                            "ready": ready, "ffmpeg_running": running, "complete": complete,
+                            "fps": fps, "stream_mode": stream_mode,
+                            "audio": "none" if capture else "aac-if-present",
                             "width": width, "height": height, "layout": "mono",
                             "source": "owned-iframe-capture" if capture else (("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api"),
-                            "stream": "/live.m3u8", "input_kind": "rendered-iframe" if capture else "provider-api-hls",
+                            "stream": "/live.m3u8", "input_kind": "rendered-iframe" if capture else ("provider-api-hls" if playback.content_type == HLS_TYPE else "provider-api-mp4"),
                             "provider_running": provider.proc.poll() is None if provider else None,
                             "provider_requests": capture.stats() if capture else (provider.stats() if provider else None),
                             "title": "movie/1" if capture else selection.suffix,
@@ -309,6 +342,9 @@ def main():
             def monitor():
                 while proc.poll() is None and (not capture or capture.error is None) and (not provider or provider.proc.poll() is None):
                     time.sleep(.5)
+                if stream_mode == "vod" and proc.poll() == 0:
+                    # Serve the complete VOD until the operator stops the service.
+                    return
                 server.shutdown()
 
             threading.Thread(target=monitor, daemon=True).start()

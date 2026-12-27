@@ -3,7 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import unittest
 
-from provider_api import HLS_TYPE, OwnedPlaybackAPI, Selection, validate_origin
+from provider_api import HLS_TYPE, MP4_TYPE, OwnedPlaybackAPI, Selection, validate_origin
 
 
 class ContractTests(unittest.TestCase):
@@ -48,6 +48,24 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.path, "/api/playback/tv/42/2/3")
         self.assertEqual(result.hls_url, self.origin + "/media/42/index.m3u8")
         self.assertEqual((result.width, result.height), (1920, 1080))
+
+    def test_mp4_vod(self):
+        self.data.update(media_path="/media/42/movie.mp4", content_type=MP4_TYPE,
+                         stream_mode="vod")
+        result = self.api.get_playback(self.selection)
+        self.assertEqual(result.media_url, self.origin + "/media/42/movie.mp4")
+        self.assertEqual(result.content_type, MP4_TYPE)
+        self.assertEqual(result.stream_mode, "vod")
+        self.data["stream_mode"] = "live"
+        with self.assertRaises(ValueError):
+            self.api.get_playback(self.selection)
+
+    def test_hls_vod_and_content_type_validation(self):
+        self.data.update(media_path="/media/42/index.m3u8", stream_mode="vod")
+        self.assertEqual(self.api.get_playback(self.selection).stream_mode, "vod")
+        self.data["media_path"] = "/media/42/movie.mp4"
+        with self.assertRaises(ValueError):
+            self.api.get_playback(self.selection)
 
     def test_requires_explicit_permission(self):
         self.data["transcode_allowed"] = False

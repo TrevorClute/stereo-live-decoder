@@ -1,6 +1,6 @@
 """Client for a documented, owner-authorized playback API.
 
-The embed URL is for a web UI; FFmpeg only receives the HLS path returned by
+The embed URL is for a web UI; FFmpeg only receives the media path returned by
 the provider's explicit playback API. No scraping or session capture.
 """
 
@@ -13,7 +13,8 @@ from urllib.request import (
 )
 
 HLS_TYPE = "application/vnd.apple.mpegurl"
-MEDIA_PATH = re.compile(r"/media/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.m3u8")
+MP4_TYPE = "video/mp4"
+MEDIA_PATH = re.compile(r"/media/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:m3u8|mp4)")
 MAX_RESPONSE = 32768
 
 
@@ -52,9 +53,17 @@ class Selection:
 @dataclass(frozen=True)
 class Playback:
     embed_url: str
-    hls_url: str
+    media_url: str
     width: int
     height: int
+    content_type: str
+    stream_mode: str
+
+    @property
+    def hls_url(self):
+        if self.content_type != HLS_TYPE:
+            raise ValueError("Not an HLS source")
+        return self.media_url
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -102,12 +111,17 @@ class OwnedPlaybackAPI:
             raise ValueError("Playback API must return a JSON object")
         if data.get("embed_path") != selection.embed_path:
             raise ValueError("Playback selection does not match the requested title")
-        if data.get("content_type") != HLS_TYPE or data.get("transcode_allowed") is not True:
-            raise ValueError("Provider must explicitly declare permitted HLS transcoding")
-        path = data.get("hls_path", "")
-        if not isinstance(path, str) or not MEDIA_PATH.fullmatch(path):
-            raise ValueError("Expected an explicit same-origin /media/*.m3u8 path")
+        mime = data.get("content_type")
+        if mime not in (HLS_TYPE, MP4_TYPE) or data.get("transcode_allowed") is not True:
+            raise ValueError("Provider must explicitly permit HLS or MP4 transcoding")
+        path = data.get("media_path", data.get("hls_path", ""))
+        extension = ".m3u8" if mime == HLS_TYPE else ".mp4"
+        if not isinstance(path, str) or not MEDIA_PATH.fullmatch(path) or not path.endswith(extension):
+            raise ValueError("Expected an explicit same-origin media path matching content_type")
+        stream_mode = data.get("stream_mode", "live" if mime == HLS_TYPE else "vod")
+        if stream_mode not in ("live", "vod") or (mime == MP4_TYPE and stream_mode != "vod"):
+            raise ValueError("Expected live or vod mode; MP4 must be vod")
         w, h = data.get("width"), data.get("height")
         if type(w) is not int or type(h) is not int or not (2 <= w <= 7680 and 2 <= h <= 7680):
             raise ValueError("Provider must declare valid source dimensions")
-        return Playback(self.origin + selection.embed_path, self.origin + path, w, h)
+        return Playback(self.origin + selection.embed_path, self.origin + path, w, h, mime, stream_mode)

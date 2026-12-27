@@ -14,6 +14,7 @@ from provider_api import Selection
 parser = argparse.ArgumentParser()
 parser.add_argument("--width", type=int, default=960)
 parser.add_argument("--height", type=int, default=540)
+parser.add_argument("--fps", type=int, choices=(24, 30, 60), default=30)
 parser.add_argument("--kind", choices=("movie", "tv"), default="movie")
 parser.add_argument("--title-id", type=int, default=1)
 parser.add_argument("--season", type=int)
@@ -32,7 +33,7 @@ def get(path):
     return opener.open(base + path, timeout=3).read()
 
 with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
-                       "--width", str(args.width), "--height", str(args.height), *title_args]) as proc:
+                       "--width", str(args.width), "--height", str(args.height), "--fps", str(args.fps), *title_args]) as proc:
     try:
         for _ in range(90):
             if proc.poll() is not None:
@@ -47,6 +48,8 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
         else:
             raise RuntimeError("Service did not become ready")
         assert health["layout"] == "mono"
+        assert health["fps"] == args.fps
+        assert health["audio"] == "aac-if-present"
         assert health["input_kind"] == "provider-api-hls"
         assert health["source"] == "owned-iframe-demo"
         assert health["provider_running"]
@@ -74,7 +77,13 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
                     "-of", "json", str(p)
                 ]))["streams"][0]
                 assert (info["codec_name"], info["width"], info["height"]) == ("h264", *dims)
-                assert info["r_frame_rate"] == "24/1"
+                assert info["r_frame_rate"] == f"{args.fps}/1"
+                audio = json.loads(subprocess.check_output([
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_name,sample_rate", "-of", "json", str(p)
+                ]))["streams"][0]
+                assert audio["codec_name"] == "aac"
+                print("Audio:", audio, flush=True)
                 print("Input:" if prefix else "Output:", info, flush=True)
         factor = min(1, args.width / 960, args.height / 540)
         assert (health["width"], health["height"]) == (
