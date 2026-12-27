@@ -1,40 +1,61 @@
-# Stereo Live Decoder
+# Stereo Live Decoder — owned-provider API prototype
 
-A controlled end-to-end prototype of an embedded video provider feeding the Linux FFmpeg decoder. The iPhone PWA still performs stereo duplication and lens correction.
+This branch illustrates how an owned video service can expose movie/episode playback through a documented API. It is a prototype contract, not a VidKing integration. The browser embed and the explicit, authorized machine-playback interface are separate. The Linux backend never discovers hidden streams or scrapes browser network requests.
 
-## Pipeline
+## Proposed provider interface
 
-1. An independent FFmpeg producer encodes a silent, generated test pattern into a rolling HLS playlist.
-2. A loopback-only HTTP provider serves an HTML player document with an explicit `<link rel="media-source" type="application/vnd.apple.mpegurl" href="media/index.m3u8">` declaration and a native HLS video element.
-3. The decoder requests the embed HTML, resolves its **published** media link, and opens that same playlist over HTTP with FFmpeg.
-4. FFmpeg decodes and re-encodes the media in one process, maintaining its aspect ratio and producing monoscopic H.264/AAC HLS at `/live.m3u8`.
-5. Stereo Cinema plays the result and applies headset optics locally.
+| Selection | Browser player | Machine playback API |
+|--|--|--|
+| Movie | `/embed/movie/{id}` | `/api/playback/movie/{id}` |
+| Episode | `/embed/tv/{id}/{season}/{episode}` | `/api/playback/tv/{id}/{season}/{episode}` |
 
-The demo is an original, controlled iframe/HLS fixture, not a copy of a third-party streaming service or its assets. It does not implement hidden media discovery, intercept browser requests, access third-party iframe URLs, or bypass playback restrictions. The provider contract is intentionally explicit. Both encoders run only because this prototype includes the source provider; a separately hosted authorized provider would already supply its source HLS.
+Example: `GET /api/playback/movie/42` returns:
 
-## Run and test
-
-Python 3.10+ and FFmpeg with libx264:
-
-```sh
-python3 service.py
-python3 smoke.py
-python3 smoke.py --width 874 --height 402
+```json
+{
+  "embed_path": "/embed/movie/42",
+  "hls_path": "/media/42/index.m3u8",
+  "content_type": "application/vnd.apple.mpegurl",
+  "transcode_allowed": true,
+  "width": 1920,
+  "height": 1080
+}
 ```
 
-The last test uses the production CPU-constrained configuration. Docker build uses the included Dockerfile. Docker Compose can run the service with `docker compose up -d --build` if the compose file is present.
+Your provider must serve the corresponding unencrypted HLS program and grant actual permission to redistribute and transcode it. The field is an explicit part of the contract, not proof of copyright authorization.
 
-- `GET /demo/`: demo host page with an iframe.
-- `GET /demo/embed`: the provider player document.
-- `GET /demo/media/index.m3u8`: the producer's HLS playlist.
-- `GET /live.m3u8`: the separate decoder output.
-- `GET /segmentXXXXXXXXX.ts`: decoded output segments.
-- `GET /health`: health, dimension, input kind, layout, and private provider request counters. Check that embed, playlist, and segment counters are positive to establish that the decoder really read the provider.
+The adapter validates the requested title, media type, same-origin HLS path, positive size, and explicit transcode permission. API redirects and arbitrary player URLs are rejected. FFmpeg decodes and re-encodes directly; lens correction remains in the PWA.
 
-The `/demo` routes are available only for the synthetic test source. The service does not accept caller-supplied player URLs or remote requests via HTTP parameters. Native HLS playback is intended for Safari. Higher latency is expected due to the two live HLS stages in this local prototype.
+## Try the built-in provider
 
-## Owner-provided media
+```sh
+python3 service.py --kind movie --title-id 42
+# OR
+python3 service.py --kind tv --title-id 42 --season 2 --episode 3
+```
 
-Put an authorized local video into the media directory; use `python3 service.py --input example.mp4` or set `LOCAL_VIDEO=example.mp4`. The simulated provider loops the file, preserves audio if present, and feeds it through the same internal HTTP pipeline. Its source demo routes are disabled in this mode. The output remains accessible to anyone who can reach the service; place it behind authentication before serving private media.
+Both routes deliberately display the same generated silent test pattern. The embedded player is at `/demo/`, the provider API at `/demo/api/playback/<selection>`, the independent source playlist at `/demo/media/index.m3u8`, the processed output at `/live.m3u8`, and health at `/health`.
 
-Set `PWA_ORIGIN` to the PWA's exact HTTPS origin when deploying. The default host is loopback; the Dockerfile sets the public listening host for the output service. The source provider always listens only on loopback. Output size defaults to a maximum of 960x540, 24 fps, with aspect ratio preserved. Output configuration from the existing Render service is a maximum of 874x402, not a forced stereo aspect ratio.
+## Future owned provider
+
+When you operate a separate HTTPS provider with the documented API, configure its origin and title selection server-side. For example:
+
+```sh
+python3 service.py --provider-origin https://media.example.invalid \
+  --kind movie --title-id 42
+```
+
+The placeholder domain is not a live service. Configuration is fixed at process startup, not controlled by arbitrary client URL parameters. For a hosted service, equivalent environment settings are `OWNED_PROVIDER_ORIGIN`, `TITLE_KIND`, `TITLE_ID`, `TITLE_SEASON`, and `TITLE_EPISODE`. The local demo still runs with no configuration; local-file input and remote-provider mode are mutually exclusive.
+
+**Deployment requirements:** the external provider must be trusted and operated by you, with network egress restricted to the provider and its approved infrastructure. FFmpeg follows the contents of an HLS playlist; the initial API path validation is not a complete network sandbox for playlist subresources. The prototype does not implement DRM, token refresh, per-user authentication, per-title streaming sessions, or multi-user scheduling. It emits one stream; place output behind access control for non-public content. A remote VOD provider finishes when its video finishes; the current live service supervises one decoder process and exits when it does. The remote HTTPS configuration has not been smoke-tested against an external provider. It is intentionally unconnected.
+
+## Tests
+
+```sh
+python3 -m unittest -v test_provider_api
+python3 smoke.py
+python3 smoke.py --width 874 --height 402
+python3 smoke.py --kind tv --title-id 42 --season 2 --episode 3
+```
+
+The tests verify movie and episode routes, missing authorization, invalid path/origin, redirect rejection, and a running separate producer -> API -> HLS decoder pipeline. No actual third-party provider is contacted. The existing live deployment is unaffected until this PR is merged.

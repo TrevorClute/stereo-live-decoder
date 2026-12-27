@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Controlled iframe/HLS provider + one continuous monoscopic FFmpeg decoder."""
 import argparse
-from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -12,22 +11,21 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
-from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+from urllib.parse import urlsplit
+from provider_api import OwnedPlaybackAPI, Selection, HLS_TYPE
 
-HLS_TYPE = "application/vnd.apple.mpegurl"
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
 EMBED = b'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Owned media demo player</title>
-<link rel="media-source" type="application/vnd.apple.mpegurl" href="media/index.m3u8">
+<link rel="media-source" type="application/vnd.apple.mpegurl" href="/media/index.m3u8">
 <style>html,body,video{margin:0;background:#000;width:100%;height:100%}video{object-fit:contain}</style>
-<video controls playsinline autoplay muted src="media/index.m3u8"></video></html>'''
+<video controls playsinline autoplay muted src="/media/index.m3u8"></video></html>'''
 DEMO = b'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Embedded HLS demo</title>
 <style>body{font:16px system-ui;background:#10141e;color:white;max-width:900px;margin:30px auto;padding:16px}iframe{width:100%;aspect-ratio:16/9;border:0;background:#000}a{color:#a5daff}</style>
-<h1>Embedded HLS demo</h1><iframe title="Demo video player" src="/demo/embed" allow="autoplay; fullscreen" allowfullscreen></iframe>
+<h1>Embedded HLS demo</h1><iframe title="Demo video player" src="/demo/embed/movie/1" allow="autoplay; fullscreen" allowfullscreen></iframe>
 <p>Original generated test pattern. This is the independent source player, before the decoder. Native HLS playback requires a compatible browser.</p>
 <p><a href="/">Decoded output</a> &middot; <a href="/health">Decoder health</a></p></html>'''
 OUTPUT_PAGE = b'''<!doctype html><html lang="en"><meta charset="utf-8">
@@ -138,11 +136,12 @@ class DemoProvider:
     def __init__(self, args, workspace):
         self.folder = workspace / "provider"
         self.args = args
+        self.selection = Selection(args.kind, args.title_id, args.season, args.episode)
         self.proc = None
         self.server = None
         self.thread = None
         self.lock = threading.Lock()
-        self.reads = {"embed_requests": 0, "playlist_requests": 0, "segment_requests": 0}
+        self.reads = {"embed_requests": 0, "api_requests": 0, "playlist_requests": 0, "segment_requests": 0}
         inp, sw, sh = source_input(args)
         self.width, self.height = fit(sw, sh, 960, 540)
         try:
@@ -166,9 +165,19 @@ class DemoProvider:
             raise
 
     def response(self, path, count=False):
-        if path == "/embed":
+        if path == self.selection.embed_path or path == "/embed":
             result = (200, EMBED, "text/html; charset=utf-8")
             key = "embed_requests"
+        elif path == self.selection.playback_path:
+            data = {
+                "embed_path": self.selection.embed_path,
+                "hls_path": "/media/index.m3u8",
+                "content_type": HLS_TYPE,
+                "transcode_allowed": True,
+                "width": self.width, "height": self.height,
+            }
+            result = (200, json.dumps(data).encode(), "application/json")
+            key = "api_requests"
         elif path.startswith("/media/"):
             name = path.removeprefix("/media/")
             result = media_response(self.folder, name, "index.m3u8")
@@ -203,44 +212,6 @@ class DemoProvider:
         stop_process(self.proc)
 
 
-class MediaLinkParser(HTMLParser):
-    """Read the explicitly published media-source declaration, not hidden player data."""
-    def __init__(self):
-        super().__init__()
-        self.links = []
-
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == "link" and a.get("rel") == "media-source" and a.get("type") == HLS_TYPE:
-            self.links.append(a.get("href", ""))
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def resolve_owned_embed(provider):
-    # Only the service-created provider is permitted. No caller-supplied host,
-    # arbitrary URLs, JavaScript/network inspection, credentials, or redirections.
-    embed_url = provider.origin + "/embed"
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    with opener.open(embed_url, timeout=5) as response:
-        if response.headers.get_content_type() != "text/html":
-            raise ValueError("Provider must return an HTML embed document")
-        body = response.read(32769)
-    if len(body) > 32768:
-        raise ValueError("Provider embed exceeds declared size limit")
-    parser = MediaLinkParser()
-    parser.feed(body.decode("utf-8"))
-    if len(parser.links) != 1:
-        raise ValueError("Expected one published HLS media-source link")
-    source = urljoin(embed_url, parser.links[0])
-    if source != provider.origin + "/media/index.m3u8":
-        raise ValueError("Media source must be the owned provider's HLS playlist")
-    return source
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--input", default=os.getenv("LOCAL_VIDEO", ""))
@@ -250,24 +221,38 @@ def main():
     p.add_argument("--width", type=positive, default=960)
     p.add_argument("--height", type=positive, default=540)
     p.add_argument("--origin", default=os.getenv("PWA_ORIGIN", ""))
+    p.add_argument("--provider-origin", default=os.getenv("OWNED_PROVIDER_ORIGIN", ""))
+    p.add_argument("--kind", choices=("movie", "tv"), default=os.getenv("TITLE_KIND", "movie"))
+    p.add_argument("--title-id", type=int, default=int(os.getenv("TITLE_ID", "1")))
+    p.add_argument("--season", type=int, default=os.getenv("TITLE_SEASON"))
+    p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE"))
     args = p.parse_args()
+    selection = Selection(args.kind, args.title_id, args.season, args.episode)
+    if args.input and args.provider_origin:
+        p.error("--input and --provider-origin are mutually exclusive")
 
     with tempfile.TemporaryDirectory(prefix="stereo-live-") as tmp:
         workspace = pathlib.Path(tmp)
-        provider = DemoProvider(args, workspace)
+        provider = None if args.provider_origin else DemoProvider(args, workspace)
         proc = None
         server = None
         try:
-            provider.wait_ready()
-            source = resolve_owned_embed(provider)
-            print("Resolved owned embed's declared HLS source", flush=True)
-            width, height = fit(provider.width, provider.height, args.width, args.height)
+            if provider:
+                provider.wait_ready()
+                api = OwnedPlaybackAPI(provider.origin, allow_loopback=True)
+            else:
+                # Deployment configuration only. No public URL-resolution endpoint.
+                api = OwnedPlaybackAPI(args.provider_origin)
+            playback = api.get_playback(selection)
+            print("Resolved owned provider playback API", flush=True)
+            width, height = fit(playback.width, playback.height, args.width, args.height)
             hls = workspace / "hls"
             # FFmpeg directly demuxes/decompresses HLS and re-encodes the frames.
             # The optical correction and stereo duplication remain in the PWA.
             proc = encode([
-                "-protocol_whitelist", "http,tcp",
-                "-rw_timeout", "15000000", "-live_start_index", "-1", "-i", source,
+                "-protocol_whitelist", "http,tcp" if provider else "https,tls,tcp",
+                "-rw_timeout", "15000000", "-live_start_index", "-1",
+                *([] if provider else ["-tls_verify", "1", "-re"]), "-i", playback.hls_url,
             ], hls, "live.m3u8", width, height)
 
             class Handler(HandlerBase):
@@ -279,14 +264,15 @@ def main():
                 def do_GET(self):
                     path = urlsplit(self.path).path
                     if path == "/health":
-                        ready = provider.ready() and (hls / "live.m3u8").is_file() and proc.poll() is None
+                        ready = (not provider or provider.ready()) and (hls / "live.m3u8").is_file() and proc.poll() is None
                         data = {
                             "ready": ready, "ffmpeg_running": proc.poll() is None,
                             "width": width, "height": height, "layout": "mono",
-                            "source": "local" if args.input else "owned-iframe-demo",
-                            "stream": "/live.m3u8", "input_kind": "iframe-declared-hls",
-                            "provider_running": provider.proc.poll() is None,
-                            "provider_requests": provider.stats(),
+                            "source": ("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api",
+                            "stream": "/live.m3u8", "input_kind": "provider-api-hls",
+                            "provider_running": provider.proc.poll() is None if provider else None,
+                            "provider_requests": provider.stats() if provider else None,
+                            "title": selection.suffix,
                         }
                         return self.respond(200 if ready else 503, json.dumps(data).encode(), "application/json")
                     if path == "/":
@@ -294,10 +280,14 @@ def main():
                     # Only the synthetic provider is public; local-file input remains
                     # on the private provider. The output is still public unless
                     # the operator places it behind authentication.
-                    if not args.input and path in ("/demo", "/demo/"):
-                        return self.respond(200, DEMO, "text/html; charset=utf-8")
-                    if not args.input and path.startswith("/demo/"):
-                        return self.respond(*provider.response(path.removeprefix("/demo")))
+                    if provider and not args.input and path in ("/demo", "/demo/"):
+                        page = DEMO.replace(b"/demo/embed/movie/1", ("/demo" + selection.embed_path).encode())
+                        return self.respond(200, page, "text/html; charset=utf-8")
+                    if provider and not args.input and path.startswith("/demo/"):
+                        code, body, mime = provider.response(path.removeprefix("/demo"))
+                        if mime.startswith("text/html"):
+                            body = body.replace(b'"/media/', b'"/demo/media/')
+                        return self.respond(code, body, mime)
                     return self.respond(*media_response(hls, path.removeprefix("/"), "live.m3u8"))
 
             server = ThreadingHTTPServer((args.host, args.port), Handler)
@@ -309,7 +299,7 @@ def main():
             signal.signal(signal.SIGINT, stop)
 
             def monitor():
-                while proc.poll() is None and provider.proc.poll() is None:
+                while proc.poll() is None and (not provider or provider.proc.poll() is None):
                     time.sleep(.5)
                 server.shutdown()
 
@@ -320,7 +310,8 @@ def main():
             if server:
                 server.server_close()
             stop_process(proc)
-            provider.close()
+            if provider:
+                provider.close()
 
 
 if __name__ == "__main__":

@@ -9,11 +9,20 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from provider_api import Selection
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--width", type=int, default=960)
 parser.add_argument("--height", type=int, default=540)
+parser.add_argument("--kind", choices=("movie", "tv"), default="movie")
+parser.add_argument("--title-id", type=int, default=1)
+parser.add_argument("--season", type=int)
+parser.add_argument("--episode", type=int)
 args = parser.parse_args()
+selection = Selection(args.kind, args.title_id, args.season, args.episode)
+title_args = ["--kind", args.kind, "--title-id", str(args.title_id)]
+if args.kind == "tv":
+    title_args += ["--season", str(args.season), "--episode", str(args.episode)]
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -23,7 +32,7 @@ def get(path):
     return opener.open(base + path, timeout=3).read()
 
 with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
-                       "--width", str(args.width), "--height", str(args.height)]) as proc:
+                       "--width", str(args.width), "--height", str(args.height), *title_args]) as proc:
     try:
         for _ in range(90):
             if proc.poll() is not None:
@@ -38,15 +47,16 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
         else:
             raise RuntimeError("Service did not become ready")
         assert health["layout"] == "mono"
-        assert health["input_kind"] == "iframe-declared-hls"
+        assert health["input_kind"] == "provider-api-hls"
         assert health["source"] == "owned-iframe-demo"
         assert health["provider_running"]
+        assert health["title"] == selection.suffix
         assert all(health["provider_requests"][k] > 0 for k in (
-            "embed_requests", "playlist_requests", "segment_requests"
+            "api_requests", "playlist_requests", "segment_requests"
         )), health
         print("Health:", health, flush=True)
         assert b'<iframe' in get("/demo/")
-        assert b'rel="media-source"' in get("/demo/embed")
+        assert b'rel="media-source"' in get("/demo" + selection.embed_path)
         source = get("/demo/media/index.m3u8").decode()
         result = get("/live.m3u8").decode()
         assert "#EXTM3U" in source and "#EXTM3U" in result
@@ -84,7 +94,7 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
             assert exc.code == 404
         else:
             raise AssertionError("Unrecognized media path should be rejected")
-        print("PASS: server read owned iframe metadata, received HLS segments, and transcoded advancing monoscopic output", flush=True)
+        print("PASS: server read owned playback API, received HLS segments, and transcoded advancing monoscopic output", flush=True)
     finally:
         proc.terminate()
         proc.wait(timeout=15)
