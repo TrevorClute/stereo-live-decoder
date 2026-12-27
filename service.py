@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""One continuous, owner-controlled FFmpeg pipeline. No URL ingestion/proxy."""
-import argparse, json, os, pathlib, re, signal, subprocess, tempfile, threading, time
+"""One continuous, owner-controlled monoscopic FFmpeg/HLS pipeline."""
+import argparse, json, os, pathlib, re, signal, subprocess, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
-from optics import maps
 
 def positive(v):
     n=int(v)
@@ -22,16 +21,16 @@ def start(args, workspace):
         ratio=probe.get("sample_aspect_ratio","1:1")
         if ratio not in ("N/A","0:1"):
             a,b=map(int,ratio.split(":")); sw=sw*a/b if b else sw
-        scale=min(1,1280/max(sw,sh))
-        sw,sh=max(2,round(sw*scale/2)*2),max(2,round(sh*scale/2)*2)
     else:
         sw,sh=960,540
         input_args=["-re","-f","lavfi","-i","testsrc2=size=960x540:rate=24"]
-    x,y=maps(workspace,sw,sh,w=args.width,h=args.height)
-    filtergraph=f"[0:v]scale={sw}:{sh},setsar=1,fps=24,format=rgb24[src];[1:v]format=gray16le[x];[2:v]format=gray16le[y];[src][x][y]remap=fill=black,format=yuv420p[vr]"
+    # Preserve source aspect ratio and perform all decode/encode inside FFmpeg.
+    scale=min(1,args.width/sw,args.height/sh)
+    width,height=max(2,int(sw*scale/2)*2),max(2,int(sh*scale/2)*2)
+    filtergraph=f"scale={width}:{height},setsar=1,fps=24,format=yuv420p"
     hls=workspace/"hls"; hls.mkdir()
-    cmd=["ffmpeg","-nostdin","-hide_banner","-loglevel","warning",*input_args,"-i",str(x),"-i",str(y),"-filter_complex_threads","1","-filter_complex",filtergraph,"-map","[vr]","-map","0:a:0?","-c:v","libx264","-threads","4","-preset","ultrafast","-tune","zerolatency","-crf","22","-g","48","-keyint_min","48","-sc_threshold","0","-c:a","aac","-b:a","128k","-f","hls","-hls_time","2","-hls_list_size","6","-hls_delete_threshold","2","-hls_flags","delete_segments+independent_segments+temp_file","-hls_segment_filename",str(hls/"segment%09d.ts"),str(hls/"live.m3u8")]
-    return subprocess.Popen(cmd),hls
+    cmd=["ffmpeg","-nostdin","-hide_banner","-loglevel","warning",*input_args,"-filter_threads","1","-vf",filtergraph,"-map","0:v:0","-map","0:a:0?","-c:v","libx264","-threads","4","-preset","ultrafast","-tune","zerolatency","-crf","22","-g","48","-keyint_min","48","-sc_threshold","0","-c:a","aac","-b:a","128k","-f","hls","-hls_time","2","-hls_list_size","6","-hls_delete_threshold","2","-hls_flags","delete_segments+independent_segments+temp_file","-hls_segment_filename",str(hls/"segment%09d.ts"),str(hls/"live.m3u8")]
+    return subprocess.Popen(cmd),hls,width,height
 
 def main():
     p=argparse.ArgumentParser()
@@ -39,12 +38,12 @@ def main():
     p.add_argument("--media-root",default=os.getenv("MEDIA_ROOT","media"))
     p.add_argument("--host",default=os.getenv("HOST","127.0.0.1"))
     p.add_argument("--port",type=int,default=int(os.getenv("PORT","8090")))
-    p.add_argument("--width",type=positive,default=1748)
-    p.add_argument("--height",type=positive,default=804)
+    p.add_argument("--width",type=positive,default=960)
+    p.add_argument("--height",type=positive,default=540)
     p.add_argument("--origin",default=os.getenv("PWA_ORIGIN",""))
     args=p.parse_args()
     with tempfile.TemporaryDirectory(prefix="stereo-live-") as tmp:
-        proc,hls=start(args,pathlib.Path(tmp))
+        proc,hls,width,height=start(args,pathlib.Path(tmp))
         class Handler(BaseHTTPRequestHandler):
             def respond(self,status,body,mime):
                 self.send_response(status)
@@ -64,7 +63,7 @@ def main():
                 path=urlsplit(self.path).path
                 if path=="/health":
                     ready=(hls/"live.m3u8").is_file() and proc.poll() is None
-                    return self.respond(200 if ready else 503,json.dumps({"ready":ready,"ffmpeg_running":proc.poll() is None,"width":args.width,"height":args.height,"source":"local" if args.input else "test-pattern","stream":"/live.m3u8"}).encode(),"application/json")
+                    return self.respond(200 if ready else 503,json.dumps({"ready":ready,"ffmpeg_running":proc.poll() is None,"width":width,"height":height,"layout":"mono","source":"local" if args.input else "test-pattern","stream":"/live.m3u8"}).encode(),"application/json")
                 if path=="/":
                     return self.respond(200,b'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Stereo Live Decoder</title><style>body{font:16px system-ui;background:#10141e;color:white;max-width:1000px;margin:40px auto;padding:20px}video{width:100%;background:#000}a{color:#a5daff}</style><h1>Stereo Live Decoder</h1><video controls playsinline autoplay muted src="/live.m3u8"></video><p>Native HLS playback (Safari). <a href="/live.m3u8">HLS playlist</a> &middot; <a href="/health">Health</a></p></html>',"text/html; charset=utf-8")
                 if path=="/live.m3u8":mime="application/vnd.apple.mpegurl"

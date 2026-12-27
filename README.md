@@ -1,5 +1,5 @@
 # Stereo Live Decoder
-Standalone continuous FFmpeg + HLS service. Test source: a silent generated video pattern. The service may also loop an owner-provided local video. It does not capture remote web players, proxy URLs, or access VidKing.
+Standalone continuous monoscopic FFmpeg + HLS service. Lens correction and stereo duplication happen in the PWA. Test source: a silent generated video pattern. The service may also loop an owner-provided local video. It does not capture remote web players, proxy URLs, or access VidKing.
 
 ## Start on Linux
 Docker and Docker Compose:
@@ -7,7 +7,7 @@ Docker and Docker Compose:
 docker compose up -d --build
 curl http://127.0.0.1:8090/health
 ```
-Without Docker: Python 3.10+ and FFmpeg with libx264 and remap:
+Without Docker: Python 3.10+ and FFmpeg with libx264:
 ```sh
 python3 service.py
 ```
@@ -26,10 +26,10 @@ LOCAL_VIDEO=example.mp4 docker compose up -d --build
 Or use `python3 service.py --input example.mp4`. The source loops continuously. Source audio is preserved if present. Files are chosen at startup, not through HTTP.
 
 ## Private remote access
-The default host and port mapping are loopback-only. Run on an owned Linux host with an authenticated HTTPS reverse proxy or private VPN; never expose the unauthenticated service directly to the public Internet. Set PWA_ORIGIN to the exact HTTPS origin of the PWA if cross-origin playback is required, and configure credentials/access via your proxy. The deployed PWA has not been modified. Its player must play already-warped HLS directly rather than pass it through its existing stereo shader. Native Safari HLS is supported as the target, but iPhone playback requires a reachable host and has not been tested.
+The default host and port mapping are loopback-only. Run on an owned Linux host with an authenticated HTTPS reverse proxy or private VPN; never expose the unauthenticated service directly to the public Internet. Set PWA_ORIGIN to the exact HTTPS origin of the PWA if cross-origin playback is required, and configure credentials/access via your proxy. The PWA must pass the monoscopic HLS video through its stereo shader; the server no longer performs optical correction. Native Safari HLS is supported as the target, but iPhone playback requires a reachable host and has not been tested.
 
-Approximate screenshot-derived V6 optics, not physically confirmed. Defaults to 1748x804 at 24fps. Use --width 1310 --height 602 on a CPU-constrained host. No head tracking, no true depth conversion.
+Defaults to a maximum of 960x540 at 24fps, retaining the source aspect ratio. Use --width 640 --height 360 on a CPU-constrained host. No head tracking, no true depth conversion.
 
 ## Integration test
 
-Run `python3 smoke.py` to verify health, H.264 stereo dimensions, and a progressing HLS playlist.
+Run `python3 smoke.py` to verify health, H.264 monoscopic dimensions, and a progressing HLS playlist.
