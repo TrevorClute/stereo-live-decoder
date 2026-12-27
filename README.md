@@ -1,6 +1,28 @@
 # Stereo Live Decoder — owned-provider API prototype
 
-This branch illustrates how an owned video service can expose movie/episode playback through a documented API. It is a prototype contract, not a VidKing integration. The browser embed and the explicit, authorized machine-playback interface are separate. The Linux backend never discovers hidden streams or scrapes browser network requests.
+This branch illustrates two ways to connect an owned video service to the decoder: an iframe-only browser capture reference and an explicit playback API. It models the general JavaScript-powered iframe/HLS architecture, not VidKing's undocumented implementation. The decoder does not discover hidden media URLs, intercept browser requests, or target third-party sites.
+
+## If the provider only exposes a JavaScript-powered iframe
+
+The optional **iframe-only** mode deliberately removes the playback API requirement from the source:
+
+1. Independently generate a short silent fMP4 HLS video fixture.
+2. An ordinary iframe loads an HTML document; its JavaScript initializes a MediaSource-backed player, fetches its own HLS playlist and appends fMP4 segments. The embed HTML has neither a video source URL nor a media-export declaration.
+3. On Linux, headless Chromium renders the iframe. Playwright waits until the video is playing, then captures the viewport as JPEG frames. It does not inspect HLS network requests or use the player's internal media URL.
+4. FFmpeg decodes the frame feed and encodes monoscopic HLS output to the same `/live.m3u8` route used by Stereo Cinema. Lens correction remains client-side.
+
+This mode only captures the process-created loopback fixture; there is no arbitrary-URL capture endpoint. Run it using the optional Dockerfile:
+
+```sh
+docker build -f Dockerfile.capture -t stereo-owned-iframe-demo .
+docker run --rm -p 127.0.0.1:8090:8090 stereo-owned-iframe-demo
+```
+
+For local development with system Chromium and the Python Playwright package, start `python3 service.py --iframe-capture-demo --chromium-path /usr/bin/chromium`. The ordinary Dockerfile and default playback API mode are unchanged except for the added module.
+
+**Limitations:** browser capture is deliberately silent and capped at a nominal 12 fps at 640×360 (or smaller, according to the output bounds); polling/screenshot timing can reduce actual capture rate. JPEG intermediate compression is a prototype trade-off, and this is not raw HLS packet forwarding. Full Chromium playback has not been end-to-end tested because the available local Chromium executable is missing; the fixture generator, JS syntax, and FFmpeg input/output pipeline passed component tests. Browser mode is heavier than direct FFmpeg HLS ingestion; do not deploy it to the free-tier Render instance without resource measurements. For an owned player running elsewhere, first design and validate a permitted capture interface and access controls. No third-party site is contacted.
+
+Test coverage: `python3 -m unittest -v test_browser_capture`.
 
 ## Proposed provider interface
 

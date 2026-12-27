@@ -13,6 +13,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 from provider_api import OwnedPlaybackAPI, Selection, HLS_TYPE
+from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT
 
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
 EMBED = b'''<!doctype html><html lang="en"><meta charset="utf-8">
@@ -222,38 +223,45 @@ def main():
     p.add_argument("--height", type=positive, default=540)
     p.add_argument("--origin", default=os.getenv("PWA_ORIGIN", ""))
     p.add_argument("--provider-origin", default=os.getenv("OWNED_PROVIDER_ORIGIN", ""))
+    p.add_argument("--iframe-capture-demo", action="store_true", help="Render and capture the bundled iframe-only fixture")
+    p.add_argument("--chromium-path", default=os.getenv("CHROMIUM_PATH", "/usr/bin/chromium"))
     p.add_argument("--kind", choices=("movie", "tv"), default=os.getenv("TITLE_KIND", "movie"))
     p.add_argument("--title-id", type=int, default=int(os.getenv("TITLE_ID", "1")))
     p.add_argument("--season", type=int, default=os.getenv("TITLE_SEASON"))
     p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE"))
     args = p.parse_args()
     selection = Selection(args.kind, args.title_id, args.season, args.episode)
-    if args.input and args.provider_origin:
-        p.error("--input and --provider-origin are mutually exclusive")
+    if sum(bool(x) for x in (args.input, args.provider_origin, args.iframe_capture_demo)) > 1:
+        p.error("Choose local media, an owned API provider, or the iframe capture demo")
 
     with tempfile.TemporaryDirectory(prefix="stereo-live-") as tmp:
         workspace = pathlib.Path(tmp)
-        provider = None if args.provider_origin else DemoProvider(args, workspace)
+        capture = OwnedIframeFixture(workspace) if args.iframe_capture_demo else None
+        provider = None if args.provider_origin or capture else DemoProvider(args, workspace)
         proc = None
         server = None
         try:
-            if provider:
-                provider.wait_ready()
-                api = OwnedPlaybackAPI(provider.origin, allow_loopback=True)
-            else:
-                # Deployment configuration only. No public URL-resolution endpoint.
-                api = OwnedPlaybackAPI(args.provider_origin)
-            playback = api.get_playback(selection)
-            print("Resolved owned provider playback API", flush=True)
-            width, height = fit(playback.width, playback.height, args.width, args.height)
             hls = workspace / "hls"
-            # FFmpeg directly demuxes/decompresses HLS and re-encodes the frames.
-            # The optical correction and stereo duplication remain in the PWA.
-            proc = encode([
-                "-protocol_whitelist", "http,tcp" if provider else "https,tls,tcp",
-                "-rw_timeout", "15000000", "-live_start_index", "-1",
-                *([] if provider else ["-tls_verify", "1", "-re"]), "-i", playback.hls_url,
-            ], hls, "live.m3u8", width, height)
+            if capture:
+                # The iframe-only mode never observes or retrieves a media URL.
+                width, height = fit(CAPTURE_WIDTH, CAPTURE_HEIGHT, args.width, args.height)
+                proc = start_frame_encoder(hls, width, height)
+                capture.capture_to(proc, args.chromium_path)
+                print("Started owned iframe rendered-surface capture", flush=True)
+            else:
+                if provider:
+                    provider.wait_ready()
+                    api = OwnedPlaybackAPI(provider.origin, allow_loopback=True)
+                else:
+                    api = OwnedPlaybackAPI(args.provider_origin)
+                playback = api.get_playback(selection)
+                print("Resolved owned provider playback API", flush=True)
+                width, height = fit(playback.width, playback.height, args.width, args.height)
+                proc = encode([
+                    "-protocol_whitelist", "http,tcp" if provider else "https,tls,tcp",
+                    "-rw_timeout", "15000000", "-live_start_index", "-1",
+                    *([] if provider else ["-tls_verify", "1", "-re"]), "-i", playback.hls_url,
+                ], hls, "live.m3u8", width, height)
 
             class Handler(HandlerBase):
                 def extra_headers(self):
@@ -264,15 +272,15 @@ def main():
                 def do_GET(self):
                     path = urlsplit(self.path).path
                     if path == "/health":
-                        ready = (not provider or provider.ready()) and (hls / "live.m3u8").is_file() and proc.poll() is None
+                        ready = (not capture or capture.ready()) and (not provider or provider.ready()) and (hls / "live.m3u8").is_file() and proc.poll() is None
                         data = {
                             "ready": ready, "ffmpeg_running": proc.poll() is None,
                             "width": width, "height": height, "layout": "mono",
-                            "source": ("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api",
-                            "stream": "/live.m3u8", "input_kind": "provider-api-hls",
+                            "source": "owned-iframe-capture" if capture else (("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api"),
+                            "stream": "/live.m3u8", "input_kind": "rendered-iframe" if capture else "provider-api-hls",
                             "provider_running": provider.proc.poll() is None if provider else None,
-                            "provider_requests": provider.stats() if provider else None,
-                            "title": selection.suffix,
+                            "provider_requests": capture.stats() if capture else (provider.stats() if provider else None),
+                            "title": "movie/1" if capture else selection.suffix,
                         }
                         return self.respond(200 if ready else 503, json.dumps(data).encode(), "application/json")
                     if path == "/":
@@ -299,7 +307,7 @@ def main():
             signal.signal(signal.SIGINT, stop)
 
             def monitor():
-                while proc.poll() is None and (not provider or provider.proc.poll() is None):
+                while proc.poll() is None and (not capture or capture.error is None) and (not provider or provider.proc.poll() is None):
                     time.sleep(.5)
                 server.shutdown()
 
@@ -310,6 +318,8 @@ def main():
             if server:
                 server.server_close()
             stop_process(proc)
+            if capture:
+                capture.close()
             if provider:
                 provider.close()
 
