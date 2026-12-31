@@ -1,0 +1,20 @@
+services:
+  decoder:
+    build: .
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      LOCAL_VIDEO: ${LOCAL_VIDEO:-}
+      OUTPUT_FPS: ${OUTPUT_FPS:-30}
+      HLS_SOURCE_URL: ${HLS_SOURCE_URL:-}
+      HLS_SOURCE_MODE: ${HLS_SOURCE_MODE:-live}
+      OWNED_PROVIDER_ORIGIN: ${OWNED_PROVIDER_ORIGIN:-}
+      TITLE_KIND: ${TITLE_KIND:-movie}
+      TITLE_ID: ${TITLE_ID:-1}
+      TITLE_SEASON: ${TITLE_SEASON:-}
+      TITLE_EPISODE: ${TITLE_EPISODE:-}
+      PWA_ORIGIN: ${PWA_ORIGIN:-}
+    volumes:
+      - ./media:/media:ro
+    restart: unless-stopped
+    init: true
