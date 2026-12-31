@@ -47,8 +47,7 @@ def load_catalog(path):
     return catalog
 
 
-def requested_title(query, catalog):
-    params = parse_qs(query, keep_blank_values=True, max_num_fields=3)
+def requested_title(params, catalog):
     if set(params) - {"imdb", "season", "episode"} or any(len(v) != 1 for v in params.values()):
         raise ValueError("Use one imdb parameter and, for TV, season and episode parameters")
     imdb = params.get("imdb", [""])[0]
@@ -64,17 +63,17 @@ def requested_title(query, catalog):
 
 
 class Stream:
-    def __init__(self, title, source, args):
+    def __init__(self, title, source, args, silent_audio=False):
         self.token = uuid4().hex
         self.folder = None
         self.last_access = time.monotonic()
         self.ready = threading.Event()
         self.finished = threading.Event()
         self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.run, args=(title, source, args), daemon=True)
+        self.thread = threading.Thread(target=self.run, args=(title, source, args, silent_audio), daemon=True)
         self.thread.start()
 
-    def run(self, title, source, args):
+    def run(self, title, source, args, silent_audio):
         try:
             with tempfile.TemporaryDirectory(prefix="stereo-imdb-") as tmp, ExitStack() as stack:
                 self.folder = Path(tmp)
@@ -100,8 +99,11 @@ class Stream:
                     width, height = int(sw // 2) * 2, int(sh // 2) * 2
 
                 buffer_segments = (args.buffer_seconds + SEGMENT_SECONDS - 1) // SEGMENT_SECONDS
+                if silent_audio:
+                    input_args.extend(["-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"])
                 encoder = encode(input_args, self.folder, PLAYLIST, width, height,
-                                 playlist_segments=6 + buffer_segments, crop=crop)
+                                 playlist_segments=6 + buffer_segments, crop=crop,
+                                 audio_input=1 if silent_audio else 0)
                 stack.callback(stop_process, encoder)
                 while not self.stop.wait(.25):
                     if encoder.poll() is not None or (browser is not None and browser.poll() is not None):
@@ -176,7 +178,12 @@ def main():
 
         def serve_playlist(self, query):
             try:
-                title = requested_title(query, catalog)
+                params = parse_qs(query, keep_blank_values=True, max_num_fields=4)
+                audio = params.pop("audio", None)
+                title = requested_title(params, catalog)
+                if audio is not None and (audio != ["silence"] or title != "tt0000008"
+                                          or catalog.get(title) is not None):
+                    raise ValueError("audio=silence is only available for the built-in silent sample")
             except ValueError as exc:
                 return self.respond(400, str(exc).encode(), "text/plain")
             if title not in catalog:
@@ -187,9 +194,10 @@ def main():
                 for key, stream in list(streams.items()):
                     if stream.finished.is_set():
                         del streams[key]
-                if title not in streams:
-                    streams[title] = Stream(title, catalog[title], args)
-                stream = streams[title]
+                key = title, audio is not None
+                if key not in streams:
+                    streams[key] = Stream(title, catalog[title], args, silent_audio=audio is not None)
+                stream = streams[key]
                 stream.last_access = time.monotonic()
             if not stream.ready.wait(args.startup_timeout):
                 return self.respond(503, b"Buffering the stream. Retry shortly.", "text/plain")

@@ -208,7 +208,7 @@ def capture_input(args):
     return capture, width // 2 * 2, height // 2 * 2, crop
 
 
-def encode(input_args, directory, filename, width, height, playlist_segments=6, crop=None):
+def encode(input_args, directory, filename, width, height, playlist_segments=6, crop=None, audio_input=0):
     directory.mkdir(parents=True, exist_ok=True)
     filters = [f"scale={width}:{height}", "setsar=1", "format=yuv420p"]
     if crop:
@@ -217,7 +217,7 @@ def encode(input_args, directory, filename, width, height, playlist_segments=6, 
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", *input_args,
         "-filter_threads", "1", "-vf", ",".join(filters),
         "-fps_mode", "passthrough",
-        "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+        "-map", "0:v:0", "-map", f"{audio_input}:a:0?", "-c:v", "libx264",
         "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency",
         "-crf", "21", "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
         "-c:a", "aac", "-b:a", "128k", "-f", "hls", "-hls_time", str(SEGMENT_SECONDS),

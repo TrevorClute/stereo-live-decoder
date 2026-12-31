@@ -79,6 +79,8 @@ python3 imdb_service.py
 
 Open [the sample playlist](http://127.0.0.1:8090/live.m3u8?imdb=tt0000008) in an HLS player. It streams the verified silent version of *Fred Ott's Sneeze*. The first request waits for the buffer to fill. Later requests for the same title share its encoder, and the service stops encoders after two minutes without playlist or segment requests.
 
+For an audio transport test, add `&audio=silence` to the built-in sample playlist. This variant adds a decodable silent AAC track to the silent film.
+
 Use `python3 imdb_service.py --catalog catalog.json` to add titles. Catalog keys are IMDb movie IDs or `IMDb show ID/season/episode`. Values are filenames under `--media-root` or HTTP(S) pages configured by the operator for unattended browser playback. Browser sources require Xvfb and Chromium on the server.
 
 ```json
