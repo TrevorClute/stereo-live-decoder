@@ -12,8 +12,10 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+import zipfile
 from provider_api import OwnedPlaybackAPI, Selection, Playback, HLS_TYPE
 from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT, CAPTURE_FPS
+from pwa_assets import load_assets
 
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
 EMBED = b'''<!doctype html><html lang="en"><meta charset="utf-8">
@@ -183,11 +185,11 @@ def media_response(folder, filename, playlist):
 
 
 class HandlerBase(BaseHTTPRequestHandler):
-    def respond(self, status, body, mime):
+    def respond(self, status, body, mime, *, cache_control="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.extra_headers()
         self.end_headers()
@@ -309,6 +311,10 @@ def main():
     p.add_argument("--season", type=int, default=os.getenv("TITLE_SEASON") or None)
     p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE") or None)
     args = p.parse_args()
+    try:
+        pwa_assets = load_assets(os.getenv("PWA_ASSETS_B64", ""))
+    except (ValueError, zipfile.BadZipFile, NotImplementedError):
+        p.error("Invalid PWA_ASSETS_B64 deployment bundle")
     selection = Selection(args.kind, args.title_id, args.season, args.episode)
     if sum(bool(x) for x in (args.input, args.provider_origin, args.hls_source_url, args.iframe_capture_demo)) > 1:
         p.error("Choose local media, a direct HLS source, an owned API provider, or the iframe capture demo")
@@ -378,6 +384,11 @@ def main():
                             "title": None if args.hls_source_url else "movie/1" if capture else selection.suffix,
                         }
                         return self.respond(200 if ready else 503, json.dumps(data).encode(), "application/json")
+                    asset_path = "/index.html" if path == "/" else path
+                    if asset_path in pwa_assets:
+                        body, mime = pwa_assets[asset_path]
+                        cache = "no-cache" if asset_path in {"/index.html", "/sw.js"} else "public, max-age=3600"
+                        return self.respond(200, body, mime, cache_control=cache)
                     if path == "/":
                         return self.respond(200, OUTPUT_PAGE, "text/html; charset=utf-8")
                     # Only the synthetic provider is public; local-file input remains

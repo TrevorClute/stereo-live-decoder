@@ -31,6 +31,10 @@ python3 service.py --hls-source-url https://media.example.invalid/live/index.m3u
 
 This feature accepts an actual playable HLS playlist, not an iframe or a webpage. The URL is not exposed through `/health`. The external stream itself still needs to permit playback and transcoding, and the source and its segments must be reachable from the Linux host. For non-public video, restrict access to the output as well.
 
+## Serve the Stereo Cinema PWA
+
+Run `python3 pwa_assets.py /path/to/stereo-cinema-pwa/public` from this checkout. Set the result as the `PWA_ASSETS_B64` environment variable in Render and deploy. The decoder serves the PWA at `/`, and Live VR reads `/live.m3u8` on the same origin. The package includes static files only and skips the optional TMDB catalog that requires a separate API. Repeat the packaging step when updating the PWA. Keep the bundle in the deploy configuration and stream credentials in their existing environment variables.
+
 ## Optional historical reference: iframe-only capture
 
 The optional **iframe-only** mode deliberately removes the playback API requirement from the source:
