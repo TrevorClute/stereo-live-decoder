@@ -1,5 +1,4 @@
 """End-to-end test: independent iframe provider -> HLS decoder -> output HLS."""
-import argparse
 import json
 import pathlib
 import socket
@@ -10,10 +9,6 @@ import time
 import urllib.error
 import urllib.request
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--width", type=int, default=960)
-parser.add_argument("--height", type=int, default=540)
-args = parser.parse_args()
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -22,8 +17,7 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def get(path):
     return opener.open(base + path, timeout=3).read()
 
-with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
-                       "--width", str(args.width), "--height", str(args.height)]) as proc:
+with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port)]) as proc:
     try:
         for _ in range(90):
             if proc.poll() is not None:
@@ -50,6 +44,18 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
         source = get("/demo/media/index.m3u8").decode()
         result = get("/live.m3u8").decode()
         assert "#EXTM3U" in source and "#EXTM3U" in result
+        buffer_seconds = health["playback_buffer_seconds"]
+        assert "#EXT-X-START" not in source
+        if buffer_seconds:
+            assert f"#EXT-X-START:TIME-OFFSET=-{buffer_seconds},PRECISE=NO" in result
+            duration = sum(
+                float(line.removeprefix("#EXTINF:").split(",")[0])
+                for line in result.splitlines()
+                if line.startswith("#EXTINF:")
+            )
+            assert duration >= buffer_seconds, (duration, buffer_seconds)
+        else:
+            assert "#EXT-X-START" not in result
         with tempfile.TemporaryDirectory() as d:
             for prefix, playlist, dims in [
                 ("/demo/media", source, (960, 540)),
@@ -66,10 +72,7 @@ with subprocess.Popen([sys.executable, "-u", "service.py", "--port", str(port),
                 assert (info["codec_name"], info["width"], info["height"]) == ("h264", *dims)
                 assert info["r_frame_rate"] == "24/1"
                 print("Input:" if prefix else "Output:", info, flush=True)
-        factor = min(1, args.width / 960, args.height / 540)
-        assert (health["width"], health["height"]) == (
-            max(2, int(960 * factor / 2) * 2), max(2, int(540 * factor / 2) * 2)
-        )
+        assert (health["width"], health["height"]) == (960, 540)
         for _ in range(40):
             if get("/live.m3u8").decode() != result and get("/demo/media/index.m3u8").decode() != source:
                 break
