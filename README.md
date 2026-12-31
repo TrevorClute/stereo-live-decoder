@@ -1,15 +1,35 @@
 # Stereo Live Decoder — owned-provider API
 
-This branch illustrates two ways to connect an owned video service to the decoder: an iframe-only browser capture reference and an explicit playback API. It models the general JavaScript-powered iframe/HLS architecture, not VidKing's undocumented implementation. The decoder does not discover hidden media URLs, intercept browser requests, or target third-party sites.
+This branch supports a directly configured HLS source, a documented playback API, and an optional local iframe capture reference. It models the general JavaScript-powered iframe/HLS architecture, not VidKing's undocumented implementation. The decoder does not discover hidden media URLs, intercept browser requests, or target third-party sites.
 
 ## Recommended: direct media ingest (default)
 
-The owner-operated provider publishes a documented playback endpoint returning an explicit HLS or MP4 path. The Linux service ingests it with FFmpeg, preserving the source audio as AAC when present. It outputs one H.264/AAC HLS stream at `/live.m3u8`; the PWA performs the eye duplication and lens correction. No Chrome, screenshots, or JPEG frames are involved in this mode.
+An owner-operated provider may supply a direct HLS URL, or expose a documented playback endpoint returning an explicit HLS or MP4 path. The Linux service ingests it with FFmpeg, preserving the source audio as AAC when present. It outputs one H.264/AAC HLS stream at `/live.m3u8`; the PWA performs the eye duplication and lens correction. No Chrome, screenshots, or JPEG frames are involved in this mode.
 
 - Output FPS: 30 by default; set `OUTPUT_FPS=24` or `OUTPUT_FPS=60` to change it. Output FPS does not create new motion detail if the original has a lower frame rate. Actual speed depends on CPU resources.
 - Live input: rolling playlist with expired segments removed.
 - VOD input (HLS or MP4): growing event playlist starting at time zero, followed by an end marker. The completed playlist remains available until the service stops. VOD segments are stored locally; budget disk space for the full title.
 - Compatible direct HLS can also play in the PWA without transcoding if your provider serves suitable codecs and CORS headers; that alternative is not enabled by this PR.
+
+## Use an existing HLS streamer (no playback API required)
+
+Set the service environment variables:
+
+| Variable | Example | Purpose |
+|---|---|---|
+| `HLS_SOURCE_URL` | `https://media.example.invalid/live/index.m3u8` | Direct, operator-authorized HLS playlist |
+| `HLS_SOURCE_MODE` | `live` | Use `vod` for a finite recording/movie to preserve the complete playlist |
+| `OUTPUT_FPS` | `30` | Optional; supports 24, 30, 60 |
+
+The example URL is a placeholder. The decoder probes video dimensions automatically, reads the manifest and media segments through FFmpeg, and outputs the same `/live.m3u8` used by the PWA. Audio is retained when present. The source URL is set only by the service operator at startup; there is no client-facing URL proxy. Clear `OWNED_PROVIDER_ORIGIN` and `LOCAL_VIDEO` when choosing this mode. The HLS URL must use HTTPS (HTTP on 127.0.0.1 is allowed for local tests). Do not commit any private stream credentials, and restrict network egress to your trusted provider and its approved media hosts. FFmpeg follows HLS references, so URL validation alone is not an egress sandbox.
+
+For local testing the equivalent options are:
+
+```sh
+python3 service.py --hls-source-url https://media.example.invalid/live/index.m3u8 --hls-source-mode live
+```
+
+This feature accepts an actual playable HLS playlist, not an iframe or a webpage. The URL is not exposed through `/health`. The external stream itself still needs to permit playback and transcoding, and the source and its segments must be reachable from the Linux host. For non-public video, restrict access to the output as well.
 
 ## Optional historical reference: iframe-only capture
 
@@ -27,7 +47,7 @@ docker build -f Dockerfile.capture -t stereo-owned-iframe-demo .
 docker run --rm -p 127.0.0.1:8090:8090 stereo-owned-iframe-demo
 ```
 
-For local development with system Chromium and the Python Playwright package, start `python3 service.py --iframe-capture-demo --chromium-path /usr/bin/chromium`. The ordinary Dockerfile and default playback API mode are does not require Chromium. The iframe capture is not the recommended playback path.
+For local development with system Chromium and the Python Playwright package, start `python3 service.py --iframe-capture-demo --chromium-path /usr/bin/chromium`. The ordinary Dockerfile and direct media modes do not require Chromium. The iframe capture is not the recommended playback path.
 
 **Limitations:** browser capture is deliberately silent and capped at a nominal 12 fps at 640×360 (or smaller, according to the output bounds); polling/screenshot timing can reduce actual capture rate. JPEG intermediate compression is a prototype trade-off, and this is not raw HLS packet forwarding. Full Chromium playback has not been end-to-end tested because the available local Chromium executable is missing; the fixture generator, JS syntax, and FFmpeg input/output pipeline passed component tests. Browser mode is heavier than direct FFmpeg HLS ingestion; do not deploy it to the free-tier Render instance without resource measurements. For an owned player running elsewhere, first design and validate a permitted capture interface and access controls. No third-party site is contacted.
 
@@ -84,7 +104,7 @@ The placeholder domain is not a live service. Configuration is fixed at process 
 ## Tests
 
 ```sh
-python3 -m unittest -v test_provider_api test_direct_vod
+python3 -m unittest -v test_provider_api test_direct_vod test_direct_hls_source
 python3 smoke.py
 python3 smoke.py --width 874 --height 402 --fps 30
 python3 smoke.py --kind tv --title-id 42 --season 2 --episode 3

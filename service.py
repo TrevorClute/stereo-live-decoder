@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
-from provider_api import OwnedPlaybackAPI, Selection, HLS_TYPE
+from provider_api import OwnedPlaybackAPI, Selection, Playback, HLS_TYPE
 from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT, CAPTURE_FPS
 
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
@@ -95,6 +95,54 @@ def playback_input(playback, *, loopback=False):
     if playback.stream_mode == "vod":
         args += ["-re"]
     return args + ["-i", playback.media_url]
+
+
+def direct_hls_playback(url, stream_mode):
+    """Resolve a trusted, operator-configured HLS URL; no player or API needed."""
+    if stream_mode not in ("live", "vod"):
+        raise ValueError("HLS source mode must be live or vod")
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        if (any(c.isspace() or ord(c) < 32 for c in url)
+                or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.fragment
+                or not parsed.path.lower().endswith(".m3u8")
+                or "\\" in parsed.netloc):
+            raise ValueError()
+        loopback = parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+        if parsed.scheme != "https" and not loopback:
+            raise ValueError()
+    except ValueError:
+        raise ValueError("HLS source must be an HTTPS .m3u8 URL (HTTP only on 127.0.0.1), without userinfo or fragment") from None
+
+    flags = ["-protocol_whitelist", "http,tcp" if loopback else "https,tls,tcp",
+             "-rw_timeout", "15000000"]
+    if not loopback:
+        flags += ["-tls_verify", "1"]
+    if stream_mode == "live":
+        flags += ["-live_start_index", "-1"]
+    # ffprobe reads the HLS stream metadata; it does not use an embed page.
+    # Do not include source URLs or subprocess stderr in public error messages.
+    try:
+        result = subprocess.run([
+            "ffprobe", "-v", "error", *flags, "-f", "hls",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,sample_aspect_ratio",
+            "-of", "json", "-i", url,
+        ], capture_output=True, check=True, timeout=35)
+        data = json.loads(result.stdout)["streams"][0]
+        width, height = data["width"], data["height"]
+        if not (2 <= width <= 7680 and 2 <= height <= 7680):
+            raise ValueError("Unsupported dimensions")
+        ratio = data.get("sample_aspect_ratio", "1:1")
+        if ratio not in ("N/A", "0:1", "1:1"):
+            a, b = map(int, ratio.split(":"))
+            if a > 0 and b > 0:
+                width = max(2, min(7680, round(width * a / b)))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, TypeError):
+        raise ValueError("Unable to probe a playable video stream from the configured HLS source") from None
+    return Playback("", url, width, height, HLS_TYPE, stream_mode), loopback
 
 
 def encode(input_args, directory, filename, width, height, *, fps=30, stream_mode="live"):
@@ -250,6 +298,10 @@ def main():
     p.add_argument("--fps", type=int, choices=(24, 30, 60), default=int(os.getenv("OUTPUT_FPS", "30")))
     p.add_argument("--origin", default=os.getenv("PWA_ORIGIN", ""))
     p.add_argument("--provider-origin", default=os.getenv("OWNED_PROVIDER_ORIGIN", ""))
+    p.add_argument("--hls-source-url", default=os.getenv("HLS_SOURCE_URL", ""),
+                   help="Trusted operator-configured direct .m3u8 source")
+    p.add_argument("--hls-source-mode", choices=("live", "vod"),
+                   default=os.getenv("HLS_SOURCE_MODE", "live"))
     p.add_argument("--iframe-capture-demo", action="store_true", help="Render and capture the bundled iframe-only fixture")
     p.add_argument("--chromium-path", default=os.getenv("CHROMIUM_PATH", "/usr/bin/chromium"))
     p.add_argument("--kind", choices=("movie", "tv"), default=os.getenv("TITLE_KIND", "movie"))
@@ -258,13 +310,13 @@ def main():
     p.add_argument("--episode", type=int, default=os.getenv("TITLE_EPISODE") or None)
     args = p.parse_args()
     selection = Selection(args.kind, args.title_id, args.season, args.episode)
-    if sum(bool(x) for x in (args.input, args.provider_origin, args.iframe_capture_demo)) > 1:
-        p.error("Choose local media, an owned API provider, or the iframe capture demo")
+    if sum(bool(x) for x in (args.input, args.provider_origin, args.hls_source_url, args.iframe_capture_demo)) > 1:
+        p.error("Choose local media, a direct HLS source, an owned API provider, or the iframe capture demo")
 
     with tempfile.TemporaryDirectory(prefix="stereo-live-") as tmp:
         workspace = pathlib.Path(tmp)
         capture = OwnedIframeFixture(workspace) if args.iframe_capture_demo else None
-        provider = None if args.provider_origin or capture else DemoProvider(args, workspace)
+        provider = None if args.provider_origin or args.hls_source_url or capture else DemoProvider(args, workspace)
         proc = None
         server = None
         try:
@@ -278,6 +330,16 @@ def main():
                 proc = start_frame_encoder(hls, width, height)
                 capture.capture_to(proc, args.chromium_path)
                 print("Started owned iframe rendered-surface capture", flush=True)
+            elif args.hls_source_url:
+                playback, loopback = direct_hls_playback(args.hls_source_url, args.hls_source_mode)
+                width, height = fit(playback.width, playback.height, args.width, args.height)
+                stream_mode = playback.stream_mode
+                # Force HLS rather than sniffing unrelated content formats.
+                ingress = playback_input(playback, loopback=loopback)
+                ingress[-2:-2] = ["-f", "hls"]
+                proc = encode(ingress, hls, "live.m3u8", width, height,
+                              fps=fps, stream_mode=stream_mode)
+                print("Started direct HLS source", flush=True)
             else:
                 if provider:
                     provider.wait_ready()
@@ -309,11 +371,11 @@ def main():
                             "fps": fps, "stream_mode": stream_mode,
                             "audio": "none" if capture else "aac-if-present",
                             "width": width, "height": height, "layout": "mono",
-                            "source": "owned-iframe-capture" if capture else (("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api"),
-                            "stream": "/live.m3u8", "input_kind": "rendered-iframe" if capture else ("provider-api-hls" if playback.content_type == HLS_TYPE else "provider-api-mp4"),
+                            "source": "direct-hls" if args.hls_source_url else "owned-iframe-capture" if capture else (("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api"),
+                            "stream": "/live.m3u8", "input_kind": "direct-hls" if args.hls_source_url else "rendered-iframe" if capture else ("provider-api-hls" if playback.content_type == HLS_TYPE else "provider-api-mp4"),
                             "provider_running": provider.proc.poll() is None if provider else None,
                             "provider_requests": capture.stats() if capture else (provider.stats() if provider else None),
-                            "title": "movie/1" if capture else selection.suffix,
+                            "title": None if args.hls_source_url else "movie/1" if capture else selection.suffix,
                         }
                         return self.respond(200 if ready else 503, json.dumps(data).encode(), "application/json")
                     if path == "/":

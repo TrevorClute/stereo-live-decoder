@@ -6,6 +6,8 @@ services:
     environment:
       LOCAL_VIDEO: ${LOCAL_VIDEO:-}
       OUTPUT_FPS: ${OUTPUT_FPS:-30}
+      HLS_SOURCE_URL: ${HLS_SOURCE_URL:-}
+      HLS_SOURCE_MODE: ${HLS_SOURCE_MODE:-live}
       OWNED_PROVIDER_ORIGIN: ${OWNED_PROVIDER_ORIGIN:-}
       TITLE_KIND: ${TITLE_KIND:-movie}
       TITLE_ID: ${TITLE_ID:-1}
