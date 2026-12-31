@@ -33,7 +33,9 @@ This feature accepts an actual playable HLS playlist, not an iframe or a webpage
 
 ## Serve the Stereo Cinema PWA
 
-Run `python3 pwa_assets.py /path/to/stereo-cinema-pwa/public` from this checkout. Set the result as the `PWA_ASSETS_B64` environment variable in Render and deploy. The decoder serves the PWA at `/`, and Live VR reads `/live.m3u8` on the same origin. The package includes static files only and skips the optional TMDB catalog that requires a separate API. Repeat the packaging step when updating the PWA. Keep the bundle in the deploy configuration and stream credentials in their existing environment variables.
+Run `python3 pwa_assets.py /path/to/stereo-cinema-pwa/public` from this checkout. Set the result as the `PWA_ASSETS_B64` environment variable in Render and deploy. The decoder serves the PWA at `/`, and Live VR reads `/live.m3u8` on the same origin. Repeat the packaging step when updating the PWA. Keep the bundle in the deploy configuration and stream credentials in their existing environment variables.
+
+To include the optional catalog in the static deployment, set `TMDB_PUBLIC_READ_TOKEN` while running the packager. This embeds the token in the browser JavaScript and enables direct catalog requests to TMDB. Anyone loading the JavaScript can read the token. Leave the variable unset to hide the catalog.
 
 ## Optional historical reference: iframe-only capture
 
