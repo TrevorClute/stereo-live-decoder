@@ -63,17 +63,17 @@ def requested_title(params, catalog):
 
 
 class Stream:
-    def __init__(self, title, source, args, silent_audio=False):
+    def __init__(self, title, source, args, audio_mode=None):
         self.token = uuid4().hex
         self.folder = None
         self.last_access = time.monotonic()
         self.ready = threading.Event()
         self.finished = threading.Event()
         self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.run, args=(title, source, args, silent_audio), daemon=True)
+        self.thread = threading.Thread(target=self.run, args=(title, source, args, audio_mode), daemon=True)
         self.thread.start()
 
-    def run(self, title, source, args, silent_audio):
+    def run(self, title, source, args, audio_mode):
         try:
             with tempfile.TemporaryDirectory(prefix="stereo-imdb-") as tmp, ExitStack() as stack:
                 self.folder = Path(tmp)
@@ -99,11 +99,13 @@ class Stream:
                     width, height = int(sw // 2) * 2, int(sh // 2) * 2
 
                 buffer_segments = (args.buffer_seconds + SEGMENT_SECONDS - 1) // SEGMENT_SECONDS
-                if silent_audio:
-                    input_args.extend(["-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"])
+                if audio_mode:
+                    audio = ("sine=frequency=440:sample_rate=48000,volume=0.5"
+                             if audio_mode == "tone" else "anullsrc=r=48000:cl=stereo")
+                    input_args.extend(["-re", "-f", "lavfi", "-i", audio])
                 encoder = encode(input_args, self.folder, PLAYLIST, width, height,
                                  playlist_segments=6 + buffer_segments, crop=crop,
-                                 audio_input=1 if silent_audio else 0)
+                                 audio_input=1 if audio_mode else 0)
                 stack.callback(stop_process, encoder)
                 while not self.stop.wait(.25):
                     if encoder.poll() is not None or (browser is not None and browser.poll() is not None):
@@ -181,9 +183,9 @@ def main():
                 params = parse_qs(query, keep_blank_values=True, max_num_fields=4)
                 audio = params.pop("audio", None)
                 title = requested_title(params, catalog)
-                if audio is not None and (audio != ["silence"] or title != "tt0000008"
+                if audio is not None and (audio not in (["silence"], ["tone"]) or title != "tt0000008"
                                           or catalog.get(title) is not None):
-                    raise ValueError("audio=silence is only available for the built-in silent sample")
+                    raise ValueError("audio=silence and audio=tone are only available for the built-in sample")
             except ValueError as exc:
                 return self.respond(400, str(exc).encode(), "text/plain")
             if title not in catalog:
@@ -194,9 +196,10 @@ def main():
                 for key, stream in list(streams.items()):
                     if stream.finished.is_set():
                         del streams[key]
-                key = title, audio is not None
+                audio_mode = audio[0] if audio else None
+                key = title, audio_mode
                 if key not in streams:
-                    streams[key] = Stream(title, catalog[title], args, silent_audio=audio is not None)
+                    streams[key] = Stream(title, catalog[title], args, audio_mode)
                 stream = streams[key]
                 stream.last_access = time.monotonic()
             if not stream.ready.wait(args.startup_timeout):
