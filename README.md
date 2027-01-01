@@ -46,14 +46,18 @@ The optional **iframe-only** mode deliberately removes the playback API requirem
 3. Chromium renders the iframe in kiosk mode on a private Xvfb display and plays into an isolated PulseAudio sink. The fixture signals when its first frame is presented.
 4. FFmpeg records the virtual display and the sink monitor, then publishes monoscopic H.264 with AAC audio at `/live.m3u8`. Lens correction remains client-side.
 
-This mode only captures the process-created loopback fixture; there is no arbitrary-URL capture endpoint. Run it using the optional Dockerfile:
+The standalone mode plays the process-created fixture. Run the ID-based capture API using the optional Dockerfile.
 
 ```sh
 docker build -f Dockerfile.capture -t stereo-owned-iframe-demo .
 docker run --rm -p 127.0.0.1:8090:8090 stereo-owned-iframe-demo
 ```
 
-For local development, install Chromium, Xvfb, PulseAudio, and FFmpeg with X11 and PulseAudio device support. Start `python3 service.py --iframe-capture-demo --chromium-path /usr/bin/chromium`. The capture uses `OUTPUT_FPS` and a 640×360 virtual display. The usual Dockerfile builds the direct media service with FFmpeg alone.
+The capture image serves the public-domain Fred Ott sample on demand. Stereo Cinema calls `GET /api/capture/movie/105158` and plays the returned `playlist` URL. The server also accepts title keys in the form `tv/<id>/<season>/<episode>`. Each instance shares one active capture while a client requests its playlist or segments.
+
+Configure `CAPTURE_IFRAME_SOURCES` with an operator-approved map such as `{"movie/12345":"https://viewer.example.com/embed/movie/12345"}`. Set `CAPTURE_ACCESS_TOKEN` for the private captures and `PWA_ORIGIN` to the viewer origin. Enter the access key in the PWA when prompted. A successful request returns an expiring playlist URL with access to that capture. Set `CAPTURE_MEDIA_HOSTS` to a comma-separated list of additional exact hosts used by the player. The configured iframe should autoplay and send a `PLAYER_EVENT` `play` or `timeupdate` message to signal startup.
+
+For the standalone test pattern, install Chromium, Xvfb, PulseAudio, and FFmpeg with X11 and PulseAudio support and run `python3 service.py --iframe-capture-demo`. The capture uses `OUTPUT_FPS`. The usual Dockerfile builds the direct media service with FFmpeg alone.
 
 Test coverage: `python3 -m unittest -v test_browser_capture`.
 

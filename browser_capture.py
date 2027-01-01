@@ -10,6 +10,7 @@ import select
 import subprocess
 import threading
 import time
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -17,6 +18,24 @@ WIDTH, HEIGHT = 640, 360
 HOST_PAGE = b"""<!doctype html><meta charset="utf-8"><style>
 html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;background:#000}
 </style><iframe title="Owned player" src="/embed/movie/1" allow="autoplay"></iframe>"""
+REMOTE_HOST_PAGE = b"""<!doctype html><meta charset="utf-8"><style>
+html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;background:#000}
+</style><iframe title="Owned player" src="{src}" allow="autoplay" sandbox="allow-scripts allow-same-origin"></iframe>
+<script src="/remote-player.js" defer></script>"""
+REMOTE_PLAYER_JS = rb"""
+const frame = document.querySelector('iframe');
+const origin = new URL(frame.src).origin;
+window.addEventListener('message', event => {
+  if (event.source !== frame.contentWindow || event.origin !== origin) return;
+  let message = event.data;
+  if (typeof message === 'string') {
+    try { message = JSON.parse(message); } catch { return; }
+  }
+  if (message?.type === 'PLAYER_EVENT' && ['play', 'timeupdate'].includes(message.data?.event)) {
+    fetch('/playing').catch(() => {});
+  }
+});
+"""
 PLAYER_PAGE = b"""<!doctype html><meta charset="utf-8"><style>
 html,body,video{width:100%;height:100%;margin:0;display:block;background:#000;object-fit:contain}
 </style><video autoplay playsinline loop></video><script src="/player.js" defer></script>"""
@@ -54,21 +73,27 @@ MEDIA_TYPES = {
 
 class OwnedIframeFixture:
     """Generate and serve a tiny VOD HLS player on loopback."""
-    def __init__(self, workspace):
+    def __init__(self, workspace, *, media_file=None, iframe_url=None, media_hosts=(), size=(WIDTH, HEIGHT)):
         self.folder = pathlib.Path(workspace) / "browser-fixture"
         self.folder.mkdir()
-        subprocess.run([
-            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-            f"testsrc2=size={WIDTH}x{HEIGHT}:rate=24", "-f", "lavfi", "-i",
-            "sine=frequency=440:sample_rate=48000", "-t", "6",
-            "-c:a", "aac", "-c:v", "libx264", "-profile:v", "baseline", "-level:v", "3.0",
-            "-threads", "2", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-f", "hls",
-            "-hls_time", "2", "-hls_playlist_type", "vod",
-            "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
-            "-hls_segment_filename", str(self.folder / "part%03d.m4s"),
-            str(self.folder / "index.m3u8")
-        ], check=True, timeout=30)
+        self.iframe_url = iframe_url
+        self.media_hosts = media_hosts
+        self.width, self.height = size
+        if not iframe_url:
+            source = (["-i", str(media_file)] if media_file else
+                      ["-f", "lavfi", "-i", f"testsrc2=size={WIDTH}x{HEIGHT}:rate=24"])
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error", *source, "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000", "-t", "6", "-shortest",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:a", "aac", "-c:v", "libx264", "-profile:v", "baseline", "-level:v", "3.0",
+                "-threads", "2", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-f", "hls",
+                "-hls_time", "2", "-hls_playlist_type", "vod",
+                "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename", str(self.folder / "part%03d.m4s"),
+                str(self.folder / "index.m3u8")
+            ], check=True, timeout=30)
         self.lock = threading.Lock()
         self.requests = {"page": 0, "embed": 0, "media": 0}
         self.playing = threading.Event()
@@ -102,7 +127,11 @@ class OwnedIframeFixture:
 
     def response(self, path):
         if path == "/host":
-            return 200, HOST_PAGE, "text/html; charset=utf-8", "page"
+            body = (REMOTE_HOST_PAGE.replace(b"{src}", escape(self.iframe_url, quote=True).encode())
+                    if self.iframe_url else HOST_PAGE)
+            return 200, body, "text/html; charset=utf-8", "page"
+        if path == "/remote-player.js" and self.iframe_url:
+            return 200, REMOTE_PLAYER_JS, "application/javascript", None
         if path == "/embed/movie/1":
             return 200, PLAYER_PAGE, "text/html; charset=utf-8", "embed"
         if path == "/player.js":
@@ -133,7 +162,7 @@ class OwnedIframeFixture:
             try:
                 display = subprocess.Popen([
                     "Xvfb", "-displayfd", str(write_fd), "-screen", "0",
-                    f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp",
+                    f"{self.width}x{self.height}x24", "-nolisten", "tcp",
                 ], pass_fds=(write_fd,))
                 self.processes.append(display)
             finally:
@@ -152,8 +181,8 @@ class OwnedIframeFixture:
         sink = "browser_capture"
         runtime = self.folder / "pulse"
         runtime.mkdir(mode=0o700)
-        env = dict(os.environ, DISPLAY=display_name, PULSE_RUNTIME_PATH=str(runtime),
-                   PULSE_SERVER=pulse_server, PULSE_SINK=sink)
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ") if key in os.environ}
+        env.update(DISPLAY=display_name, PULSE_RUNTIME_PATH=str(runtime), PULSE_SERVER=pulse_server, PULSE_SINK=sink)
         audio = subprocess.Popen([
             "pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
             "--log-level=error", "--load", f"module-null-sink sink_name={sink} rate=48000",
@@ -166,22 +195,26 @@ class OwnedIframeFixture:
                 raise RuntimeError("The browser's capture audio device did not initialize")
             time.sleep(.05)
 
+        hosts = ["127.0.0.1"]
+        if self.iframe_url:
+            hosts += [urlsplit(self.iframe_url).hostname, *self.media_hosts]
+        resolver = ", ".join(["MAP * ~NOTFOUND", *(f"EXCLUDE {host}" for host in hosts)])
         browser = subprocess.Popen([
             chromium_path, "--ozone-platform=x11", "--no-sandbox", "--no-first-run",
             "--no-default-browser-check", "--disable-background-networking", "--disable-dev-shm-usage",
-            "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--no-proxy-server", f"--host-resolver-rules={resolver}",
             "--autoplay-policy=no-user-gesture-required", "--kiosk",
             f"--user-data-dir={self.folder / 'chromium'}", self.origin + "/host",
         ], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes.append(browser)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 35
         while not self.playing.wait(.2):
             if browser.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("The iframe did not start video playback")
 
         return [
             "-thread_queue_size", "128", "-f", "x11grab", "-framerate", str(fps),
-            "-draw_mouse", "0", "-video_size", f"{WIDTH}x{HEIGHT}", "-i", display_name,
+            "-draw_mouse", "0", "-video_size", f"{self.width}x{self.height}", "-i", display_name,
             "-thread_queue_size", "128", "-f", "pulse", "-server", pulse_server, "-i", f"{sink}.monitor",
         ]
 

@@ -2,5 +2,6 @@
 !service.py
 !provider_api.py
 !browser_capture.py
+!capture_api.py
 !optics.py
 !pwa_assets.py
