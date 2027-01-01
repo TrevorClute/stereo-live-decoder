@@ -1,11 +1,10 @@
 import json
-import pathlib
 import subprocess
 import tempfile
 import unittest
 from urllib.request import build_opener, ProxyHandler
 
-from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH, HEIGHT, CAPTURE_FPS, PLAYER_JS
+from browser_capture import OwnedIframeFixture, WIDTH, HEIGHT, PLAYER_JS
 
 
 class CaptureFixtureTests(unittest.TestCase):
@@ -27,44 +26,21 @@ class CaptureFixtureTests(unittest.TestCase):
                     self.assertIn(b'part000.m4s', manifest)
                 source = fixture.folder / "index.m3u8"
                 probe = subprocess.check_output([
-                    "ffprobe", "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=codec_name,width,height",
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "stream=codec_type,codec_name,width,height",
                     "-of", "json", str(source)
                 ])
-                info = json.loads(probe)["streams"][0]
+                streams = {info["codec_type"]: info for info in json.loads(probe)["streams"]}
+                info = streams["video"]
                 self.assertEqual((info["codec_name"], info["width"], info["height"]),
                                  ("h264", WIDTH, HEIGHT))
+                self.assertEqual(streams["audio"]["codec_name"], "aac")
                 with tempfile.NamedTemporaryFile(suffix=".js") as script:
                     script.write(PLAYER_JS)
                     script.flush()
                     subprocess.run(["node", "--check", script.name], check=True)
             finally:
                 fixture.close()
-
-    def test_ffmpeg_frame_ingress(self):
-        with tempfile.TemporaryDirectory() as d:
-            # Deterministic simulated capture feed; not a Chromium runtime test.
-            output = pathlib.Path(d) / "hls"
-            samples = subprocess.check_output([
-                "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
-                "-i", f"testsrc2=size={WIDTH}x{HEIGHT}:rate={CAPTURE_FPS}",
-                "-t", "4", "-c:v", "mjpeg", "-threads", "1",
-                "-q:v", "5", "-f", "image2pipe", "pipe:1"
-            ])
-            proc = start_frame_encoder(output)
-            proc.communicate(samples, timeout=30)
-            self.assertEqual(proc.returncode, 0)
-            self.assertTrue((output / "live.m3u8").is_file())
-            self.assertGreaterEqual(len(list(output.glob("segment*.ts"))), 2)
-            info = json.loads(subprocess.check_output([
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-                "-of", "json", str(next(output.glob("segment*.ts")))
-            ]))["streams"][0]
-            self.assertEqual((info["codec_name"], info["width"], info["height"]),
-                             ("h264", WIDTH, HEIGHT))
-            self.assertEqual(info["r_frame_rate"], f"{CAPTURE_FPS}/1")
-
 
 if __name__ == "__main__":
     unittest.main()

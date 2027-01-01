@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlsplit
 import zipfile
 from provider_api import OwnedPlaybackAPI, Selection, Playback, HLS_TYPE
-from browser_capture import OwnedIframeFixture, start_frame_encoder, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT, CAPTURE_FPS
+from browser_capture import OwnedIframeFixture, WIDTH as CAPTURE_WIDTH, HEIGHT as CAPTURE_HEIGHT
 from pwa_assets import load_assets
 
 SEGMENT = re.compile(r"segment[0-9]{9,}\.ts")
@@ -35,7 +35,9 @@ OUTPUT_PAGE = b'''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Stereo Live Decoder</title>
 <style>body{font:16px system-ui;background:#10141e;color:white;max-width:1000px;margin:40px auto;padding:20px}video{width:100%;background:#000}a{color:#a5daff}</style>
 <h1>Stereo Live Decoder</h1><video controls playsinline autoplay muted src="/live.m3u8"></video>
-<p>Monoscopic output; lens correction runs in the PWA. <a href="/demo/">Source iframe demo</a> &middot; <a href="/health">Health</a></p></html>'''
+<p>{description} <a href="/health">Health</a></p></html>'''
+CAPTURE_DESCRIPTION = b"Chromium is recording a test pattern and tone. Unmute the player to hear the tone."
+DECODER_DESCRIPTION = b'Monoscopic output; lens correction runs in the PWA. <a href="/demo/">Source iframe demo</a> &middot;'
 
 
 def positive(v):
@@ -147,7 +149,7 @@ def direct_hls_playback(url, stream_mode):
     return Playback("", url, width, height, HLS_TYPE, stream_mode), loopback
 
 
-def encode(input_args, directory, filename, width, height, *, fps=30, stream_mode="live"):
+def encode(input_args, directory, filename, width, height, *, fps=30, stream_mode="live", audio_map="0:a:0?"):
     directory.mkdir(parents=True, exist_ok=True)
     flags = "independent_segments+temp_file"
     if stream_mode == "vod":
@@ -160,7 +162,7 @@ def encode(input_args, directory, filename, width, height, *, fps=30, stream_mod
     cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", *input_args,
         "-filter_threads", "1", "-vf", f"scale={width}:{height},setsar=1,fps={fps},format=yuv420p",
-        "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+        "-map", "0:v:0", "-map", audio_map, "-c:v", "libx264",
         "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency",
         "-crf", "21", "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "128k", "-f", "hls", "-hls_time", "2",
@@ -329,13 +331,12 @@ def main():
             hls = workspace / "hls"
             playback = None
             stream_mode = "live"
-            fps = CAPTURE_FPS if capture else args.fps
+            fps = args.fps
             if capture:
-                # The iframe-only mode never observes or retrieves a media URL.
                 width, height = fit(CAPTURE_WIDTH, CAPTURE_HEIGHT, args.width, args.height)
-                proc = start_frame_encoder(hls, width, height)
-                capture.capture_to(proc, args.chromium_path)
-                print("Started owned iframe rendered-surface capture", flush=True)
+                proc = encode(capture.capture_inputs(args.chromium_path, fps), hls, "live.m3u8",
+                              width, height, fps=fps, audio_map="1:a:0")
+                print("Started owned iframe video and audio capture", flush=True)
             elif args.hls_source_url:
                 playback, loopback = direct_hls_playback(args.hls_source_url, args.hls_source_mode)
                 width, height = fit(playback.width, playback.height, args.width, args.height)
@@ -375,7 +376,7 @@ def main():
                         data = {
                             "ready": ready, "ffmpeg_running": running, "complete": complete,
                             "fps": fps, "stream_mode": stream_mode,
-                            "audio": "none" if capture else "aac-if-present",
+                            "audio": "aac" if capture else "aac-if-present",
                             "width": width, "height": height, "layout": "mono",
                             "source": "direct-hls" if args.hls_source_url else "owned-iframe-capture" if capture else (("local" if args.input else "owned-iframe-demo") if provider else "owned-playback-api"),
                             "stream": "/live.m3u8", "input_kind": "direct-hls" if args.hls_source_url else "rendered-iframe" if capture else ("provider-api-hls" if playback.content_type == HLS_TYPE else "provider-api-mp4"),
@@ -390,7 +391,9 @@ def main():
                         cache = "no-cache" if asset_path in {"/index.html", "/sw.js"} else "public, max-age=3600"
                         return self.respond(200, body, mime, cache_control=cache)
                     if path == "/":
-                        return self.respond(200, OUTPUT_PAGE, "text/html; charset=utf-8")
+                        description = CAPTURE_DESCRIPTION if capture else DECODER_DESCRIPTION
+                        page = OUTPUT_PAGE.replace(b"{description}", description)
+                        return self.respond(200, page, "text/html; charset=utf-8")
                     # Only the synthetic provider is public; local-file input remains
                     # on the private provider. The output is still public unless
                     # the operator places it behind authentication.
@@ -413,7 +416,7 @@ def main():
             signal.signal(signal.SIGINT, stop)
 
             def monitor():
-                while proc.poll() is None and (not capture or capture.error is None) and (not provider or provider.proc.poll() is None):
+                while proc.poll() is None and (not capture or capture.ready()) and (not provider or provider.proc.poll() is None):
                     time.sleep(.5)
                 if stream_mode == "vod" and proc.poll() == 0:
                     # Serve the complete VOD until the operator stops the service.

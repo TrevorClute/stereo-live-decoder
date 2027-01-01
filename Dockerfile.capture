@@ -1,7 +1,6 @@
-# Optional prototype image. Not intended for a free-tier Render instance.
+# Chromium screen and audio capture for the bundled iframe fixture.
 FROM python:3.12-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg chromium ca-certificates fonts-liberation && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir playwright==1.62.0
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg chromium xvfb pulseaudio ca-certificates fonts-liberation && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY service.py provider_api.py browser_capture.py optics.py pwa_assets.py ./
 RUN useradd --create-home --uid 10001 decoder
