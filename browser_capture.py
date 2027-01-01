@@ -20,7 +20,7 @@ html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;backgrou
 </style><iframe title="Owned player" src="/embed/movie/1" allow="autoplay"></iframe>"""
 REMOTE_HOST_PAGE = b"""<!doctype html><meta charset="utf-8"><style>
 html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;background:#000}
-</style><iframe title="Owned player" src="{src}" allow="autoplay" sandbox="allow-scripts allow-same-origin"></iframe>
+</style><iframe title="Owned player" src="{src}" allow="autoplay"{sandbox}></iframe>
 <script src="/remote-player.js" defer></script>"""
 REMOTE_PLAYER_JS = rb"""
 const frame = document.querySelector('iframe');
@@ -73,11 +73,13 @@ MEDIA_TYPES = {
 
 class OwnedIframeFixture:
     """Generate and serve a tiny VOD HLS player on loopback."""
-    def __init__(self, workspace, *, media_file=None, iframe_url=None, media_hosts=(), size=(WIDTH, HEIGHT)):
+    def __init__(self, workspace, *, media_file=None, iframe_url=None, media_hosts=(),
+                 size=(WIDTH, HEIGHT), sandbox=True):
         self.folder = pathlib.Path(workspace) / "browser-fixture"
         self.folder.mkdir()
         self.iframe_url = iframe_url
         self.media_hosts = media_hosts
+        self.sandbox = sandbox
         self.width, self.height = size
         if not iframe_url:
             source = (["-i", str(media_file)] if media_file else
@@ -127,8 +129,12 @@ class OwnedIframeFixture:
 
     def response(self, path):
         if path == "/host":
-            body = (REMOTE_HOST_PAGE.replace(b"{src}", escape(self.iframe_url, quote=True).encode())
-                    if self.iframe_url else HOST_PAGE)
+            if self.iframe_url:
+                sandbox = b' sandbox="allow-scripts allow-same-origin"' if self.sandbox else b""
+                body = REMOTE_HOST_PAGE.replace(b"{sandbox}", sandbox)
+                body = body.replace(b"{src}", escape(self.iframe_url, quote=True).encode())
+            else:
+                body = HOST_PAGE
             return 200, body, "text/html; charset=utf-8", "page"
         if path == "/remote-player.js" and self.iframe_url:
             return 200, REMOTE_PLAYER_JS, "application/javascript", None

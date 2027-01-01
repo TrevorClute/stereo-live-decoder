@@ -53,7 +53,7 @@ docker build -f Dockerfile.capture -t stereo-owned-iframe-demo .
 docker run --rm -p 127.0.0.1:8090:8090 stereo-owned-iframe-demo
 ```
 
-The capture image serves the public-domain Fred Ott sample on demand. Stereo Cinema sends the selected TMDB ID to `/api/capture/`. The request handler accepts `movie/105158` and returns HTTP `404` for every other title or episode before starting a capture. Each instance shares one active capture while clients request its playlist or segments.
+The capture image opens the Fred Ott VidKing iframe on demand. Stereo Cinema sends the selected TMDB ID to `/api/capture/`. The request handler maps `movie/105158` to VidKing’s `tt0000008` iframe and returns HTTP `404` for every other title or episode before starting a capture. Each instance shares one active capture while clients request its playlist or segments.
 
 The request handler’s title check gates operator-provided iframe sources. For a deployment configured to accept those sources, `CAPTURE_IFRAME_SOURCES` maps title keys to approved iframe URLs, `CAPTURE_ACCESS_TOKEN` protects access, and `PWA_ORIGIN` sets the viewer origin. `CAPTURE_MEDIA_HOSTS` lists extra player hostnames. The iframe should autoplay and send a `PLAYER_EVENT` `play` or `timeupdate` message.
 

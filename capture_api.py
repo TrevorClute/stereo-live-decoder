@@ -13,7 +13,6 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from browser_capture import OwnedIframeFixture
@@ -24,7 +23,8 @@ TITLE = re.compile(r"(?:movie/[1-9][0-9]{0,9}|tv/[1-9][0-9]{0,9}/(?:0|[1-9][0-9]
 HOST = re.compile(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+")
 STREAM = re.compile(r"/streams/([0-9a-f]{32})/(live\.m3u8|segment[0-9]{9,}\.ts)")
 SAMPLE_KEY = "movie/105158"
-SAMPLE = "https://upload.wikimedia.org/wikipedia/commons/7/70/Record_of_a_sneeze.ogv"
+SAMPLE_IFRAME = "https://player.vidking.ws/embed/movie/tt0000008?autoplay=1"
+SAMPLE_MEDIA_HOST = "stellarconductornexus.com"
 PLAYLIST = "live.m3u8"
 IDLE_SECONDS = 50
 PREVIEW_SCRIPT = b"""<p id="captureStatus" role="status">Preparing Chromium capture&hellip;</p>
@@ -75,17 +75,11 @@ class CaptureSession:
             with tempfile.TemporaryDirectory(prefix="stereo-capture-") as work:
                 workspace = Path(work)
                 self.folder = workspace / "hls"
-                sample = None
-                size = (640, 360)
-                if not iframe:
-                    size = (480, 360)
-                    sample = workspace / "fred-ott.ogv"
-                    with urlopen(Request(SAMPLE, headers={"User-Agent": "StereoCinema/1.0 (public-domain playback test)"}), timeout=15) as response:
-                        data = response.read(2_000_001)
-                    if len(data) > 2_000_000 or not data.startswith(b"OggS"):
-                        raise ValueError("The public-domain test clip was unavailable")
-                    sample.write_bytes(data)
-                capture = OwnedIframeFixture(workspace, media_file=sample, iframe_url=iframe, media_hosts=hosts, size=size)
+                sample = self.title == SAMPLE_KEY
+                size = (480, 360) if sample else (640, 360)
+                media_hosts = (*hosts, SAMPLE_MEDIA_HOST) if sample else hosts
+                capture = OwnedIframeFixture(workspace, iframe_url=iframe, media_hosts=media_hosts,
+                                            size=size, sandbox=not sample)
                 proc = None
                 try:
                     inputs = capture.capture_inputs(os.getenv("CHROMIUM_PATH", "/usr/bin/chromium"), fps)
@@ -154,7 +148,8 @@ def main():
                 return 401, {"error": "A capture access key is required."}
             with lock:
                 if not active or active.finished.is_set():
-                    active = CaptureSession(title, sources.get(title), hosts, fps)
+                    iframe = SAMPLE_IFRAME if title == SAMPLE_KEY else sources[title]
+                    active = CaptureSession(title, iframe, hosts, fps)
                 if active.title != title:
                     return 409, {"error": "The capture server is busy with another title."}
                 session = active
@@ -175,7 +170,7 @@ def main():
             if path == "/health":
                 return self.json(200, {"ready": True, "layout": "mono", "fps": fps, "input_kind": "rendered-iframe"})
             if path == "/":
-                description = b"Live Chromium capture of the public-domain Fred Ott clip. Unmute to hear the test tone."
+                description = b"Live Chromium capture of the Fred Ott iframe from VidKing."
                 page = OUTPUT_PAGE.replace(b"{description}", description).replace(b' src="/live.m3u8"', b'')
                 return self.respond(200, page.replace(b"</html>", PREVIEW_SCRIPT + b"</html>"), "text/html; charset=utf-8")
             if path == "/" + PLAYLIST:
