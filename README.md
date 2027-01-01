@@ -53,9 +53,9 @@ docker build -f Dockerfile.capture -t stereo-owned-iframe-demo .
 docker run --rm -p 127.0.0.1:8090:8090 stereo-owned-iframe-demo
 ```
 
-The capture image serves the public-domain Fred Ott sample on demand. Stereo Cinema calls `GET /api/capture/movie/105158` and plays the returned `playlist` URL. The server also accepts title keys in the form `tv/<id>/<season>/<episode>`. Each instance shares one active capture while a client requests its playlist or segments.
+The capture image serves the public-domain Fred Ott sample on demand. Stereo Cinema sends the selected TMDB ID to `/api/capture/`. The request handler accepts `movie/105158` and returns HTTP `404` for every other title or episode before starting a capture. Each instance shares one active capture while clients request its playlist or segments.
 
-Configure `CAPTURE_IFRAME_SOURCES` with an operator-approved map such as `{"movie/12345":"https://viewer.example.com/embed/movie/12345"}`. Set `CAPTURE_ACCESS_TOKEN` for the private captures and `PWA_ORIGIN` to the viewer origin. Enter the access key in the PWA when prompted. A successful request returns an expiring playlist URL with access to that capture. Set `CAPTURE_MEDIA_HOSTS` to a comma-separated list of additional exact hosts used by the player. The configured iframe should autoplay and send a `PLAYER_EVENT` `play` or `timeupdate` message to signal startup.
+The request handler’s title check gates operator-provided iframe sources. For a deployment configured to accept those sources, `CAPTURE_IFRAME_SOURCES` maps title keys to approved iframe URLs, `CAPTURE_ACCESS_TOKEN` protects access, and `PWA_ORIGIN` sets the viewer origin. `CAPTURE_MEDIA_HOSTS` lists extra player hostnames. The iframe should autoplay and send a `PLAYER_EVENT` `play` or `timeupdate` message.
 
 For the standalone test pattern, install Chromium, Xvfb, PulseAudio, and FFmpeg with X11 and PulseAudio support and run `python3 service.py --iframe-capture-demo`. The capture uses `OUTPUT_FPS`. The usual Dockerfile builds the direct media service with FFmpeg alone.
 

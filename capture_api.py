@@ -167,14 +167,17 @@ def main():
 
         def do_GET(self):
             path = urlsplit(self.path).path
+            if path.startswith("/api/capture/"):
+                title = path.removeprefix("/api/capture/")
+                if title != SAMPLE_KEY:
+                    return self.json(404, {"error": "Only Fred Ott's Sneeze (TMDB 105158) is available."})
+                return self.json(*self.select_title(title))
             if path == "/health":
                 return self.json(200, {"ready": True, "layout": "mono", "fps": fps, "input_kind": "rendered-iframe"})
             if path == "/":
                 description = b"Live Chromium capture of the public-domain Fred Ott clip. Unmute to hear the test tone."
                 page = OUTPUT_PAGE.replace(b"{description}", description).replace(b' src="/live.m3u8"', b'')
                 return self.respond(200, page.replace(b"</html>", PREVIEW_SCRIPT + b"</html>"), "text/html; charset=utf-8")
-            if path.startswith("/api/capture/"):
-                return self.json(*self.select_title(path.removeprefix("/api/capture/")))
             if path == "/" + PLAYLIST:
                 status, selection = self.select_title(SAMPLE_KEY)
                 if status != 200:
